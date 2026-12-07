@@ -22,7 +22,7 @@ from ..models.factory import (
         cosine_distance_matrix
     )
 from ..models.architecture import BGC_MLM, MLM
-from ..data.wrappers import MLMDataset
+from ..data.wrappers import MLMTokenIdDataset
 
 
 class BaseLightningModule(pl.LightningModule):
@@ -411,8 +411,7 @@ class BGCTrainer:
         num_workers = self.args_dict.get("num_workers")
         self.num_workers = default_num_workers() if num_workers is None else num_workers
         
-        self.bgc_tokens = None
-        self.padded_bgcs = None
+        self.padded_bgcs = None  # (n_bgcs, max_bgc_length) int32 token indices, set by load_data()
         self.dataset = None
         self.train_set = None
         self.val_set = None
@@ -464,59 +463,65 @@ class BGCTrainer:
                 )
                 pfam_tokens = [row[0] for row in cursor.fetchall()]
 
+                if not pfam_tokens:
+                    print(f"Warning: no PFAM tokens in TokenList with prevalence >= {self.unknown_threshold}; "
+                          "all domains will map to UNK.")
+
+                # Vocabulary: special tokens, then structural tokens added by bgc_reprocessing.py
+                # (not stored in TokenList), then PFAM domains
+                self.token_list = (
+                    ["PAD", "CLS", "SEP", "MASK", "UNK"]
+                    + self.STRUCTURAL_TOKENS
+                    + [t for t in pfam_tokens if t not in self.STRUCTURAL_TOKENS]
+                )
+                token_to_id = {t: i for i, t in enumerate(self.token_list)}
+                pad_id, cls_id, sep_id, unk_id = (token_to_id[t] for t in ("PAD", "CLS", "SEP", "UNK"))
+                assert pad_id == 0, "PAD must have index 0 (ignore_index of the loss, padding_idx of the embedding)"
+
+                # Rows are converted to token indices as they are read, so the token strings
+                # are never all held in memory at once.
+                # As in the original script: skip BGCs that do not fit in max_bgc_length
+                # with CLS/SEP added and map tokens below the threshold to UNK.
+                max_body = self.max_bgc_length - 2
+                n_loaded = 0
+                encoded = []
                 cursor.execute(
                     "SELECT tokenized_sequence FROM RegionSequences "
                     "WHERE tokenized_sequence IS NOT NULL AND tokenized_sequence != ''"
                 )
-                results = cursor.fetchall()
+                for (tokenized_seq,) in cursor:
+                    # bgc_reprocessing.py joins tokens with ", " -> split on "," and strip whitespace
+                    tokens = [t.strip() for t in tokenized_seq.split(",") if t.strip()]
+                    if not tokens:
+                        continue
+                    n_loaded += 1
+                    if len(tokens) > max_body:
+                        continue
+                    encoded.append(np.array(
+                        [cls_id] + [token_to_id.get(t, unk_id) for t in tokens] + [sep_id],
+                        dtype=np.int32
+                    ))
         except sqlite3.Error as e:
             raise RuntimeError(f"Failed to load data from SQLite database {db_path}: {e}") from e
 
-        # bgc_reprocessing.py joins tokens with ", " -> split on "," and strip whitespace
-        sequences = []
-        for (tokenized_seq,) in results:
-            tokens = [t.strip() for t in tokenized_seq.split(",") if t.strip()]
-            if tokens:
-                sequences.append(tokens)
-        print(f"Successfully loaded {len(sequences)} sequences from SQLite database.")
-
-        if not sequences:
+        print(f"Successfully loaded {n_loaded} sequences from SQLite database.")
+        if n_loaded == 0:
             raise ValueError("No sequences loaded from the database. Cannot proceed without data.")
-        if not pfam_tokens:
-            print(f"Warning: no PFAM tokens in TokenList with prevalence >= {self.unknown_threshold}; "
-                  "all domains will map to UNK.")
-
-        # Vocabulary: special tokens, then structural tokens added by bgc_reprocessing.py
-        # (not stored in TokenList), then PFAM domains
-        self.token_list = (
-            ["PAD", "CLS", "SEP", "MASK", "UNK"]
-            + self.STRUCTURAL_TOKENS
-            + [t for t in pfam_tokens if t not in self.STRUCTURAL_TOKENS]
-        )
-        vocab = set(self.token_list)
-
-        # As in the original script: skip BGCs that do not fit in max_bgc_length
-        # with CLS/SEP added, map tokens below the threshold to UNK, then pad
-        self.bgc_tokens = []
-        for seq in sequences:
-            if len(seq) + 2 > self.max_bgc_length:
-                continue
-            self.bgc_tokens.append(
-                ["CLS"] + [t if t in vocab else "UNK" for t in seq] + ["SEP"]
-            )
-        print(str(len(self.bgc_tokens)) + " BGCs under length threshold")
+        print(str(len(encoded)) + " BGCs under length threshold")
         print(str(len(self.token_list)) + " tokens past count threshold")
-        if not self.bgc_tokens:
+        if not encoded:
             raise ValueError(f"No BGCs fit within max_bgc_length={self.max_bgc_length}.")
 
         self.write_token_list()
 
-        self.padded_bgcs = [
-            bgc + ["PAD"] * (self.max_bgc_length - len(bgc))
-            for bgc in self.bgc_tokens
-        ]
+        # Pad into a single int32 array (PAD = 0). One array instead of lists of strings
+        # keeps memory low and is shared by DataLoader workers without being copied.
+        self.padded_bgcs = np.zeros((len(encoded), self.max_bgc_length), dtype=np.int32)
+        for i, ids in enumerate(encoded):
+            self.padded_bgcs[i, :len(ids)] = ids
+        del encoded
 
-        self.dataset = MLMDataset(self.padded_bgcs, self.token_list, seq_len=self.max_bgc_length)
+        self.dataset = MLMTokenIdDataset(self.padded_bgcs, self.token_list, seq_len=self.max_bgc_length)
         train_fraction = self.args_dict.get("train_fraction", 0.9)
         n_train = math.floor(train_fraction * len(self.dataset))
         self.train_set, self.val_set = random_split(
@@ -525,7 +530,7 @@ class BGCTrainer:
         print("train len " + str(len(self.train_set)))
         print("val len " + str(len(self.val_set)))
         print("vocab size " + str(len(self.token_list)))
-        print(self.padded_bgcs[0])
+        print([self.token_list[i] for i in self.padded_bgcs[0]])
 
     def write_token_list(self):
         """ Same file name/format as the original script, read by the downstream scripts. """

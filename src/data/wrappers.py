@@ -46,6 +46,57 @@ class MLMDataset(Dataset):
         bgc_object = self.maskSequence(bgc, self.token_list)
         return bgc_object
 
+class MLMTokenIdDataset(Dataset):
+    """
+    Memory-efficient version of MLMDataset used for pretraining.
+
+    data is a 2D integer numpy array (n_bgcs, seq_len) of token indices that
+    already include CLS/SEP/PAD, instead of lists of token strings. A single
+    numpy array is shared between DataLoader worker processes without being
+    copied; lists of Python strings are gradually copied into every worker.
+
+    Masking matches MLMDataset.maskSequence: CLS/SEP/PAD are never selected;
+    other tokens are selected with p=0.15 and replaced with MASK (80%), a random
+    token from the whole vocabulary (10%) or left unchanged (10%). Labels are the
+    original token index at selected positions and 0 (PAD, ignored by the loss)
+    elsewhere. Random numbers come from torch instead of Python's random module,
+    so the masks are not identical to MLMDataset's but have the same distribution.
+    """
+    def __init__(self, data, token_list, seq_len=20):
+        self.seq_len = seq_len
+        self.token_list = token_list
+        self.lines = data
+        self.corpus_lines = len(data)
+        self.pad_id = token_list.index("PAD")
+        self.cls_id = token_list.index("CLS")
+        self.sep_id = token_list.index("SEP")
+        self.mask_id = token_list.index("MASK")
+        self.vocab_size = len(token_list)
+
+    def __len__(self):
+        return self.corpus_lines
+
+    def maskSequence(self, sequence):
+        sequence = torch.as_tensor(sequence, dtype=torch.long)
+        special = (sequence == self.pad_id) | (sequence == self.cls_id) | (sequence == self.sep_id)
+        prob = torch.rand(sequence.shape)
+        selected = (prob < 0.15) & ~special
+        prob = prob / 0.15
+        to_mask = selected & (prob < 0.8)
+        to_random = selected & (prob >= 0.8) & (prob < 0.9)
+
+        output = sequence.clone()
+        output[to_mask] = self.mask_id
+        output[to_random] = torch.randint(self.vocab_size, (int(to_random.sum()),))
+        output_label = torch.where(selected, sequence, torch.zeros_like(sequence))
+        return {"bert_input": output, "bert_label": output_label}
+
+    def get_sent(self, index):
+        return self.lines[index]
+
+    def __getitem__(self, item):
+        return self.maskSequence(self.get_sent(item))
+
 class specificMaskMLMDataset(Dataset):
     def __init__(self, data, token_list, mask_indices, seq_len=20):
         self.seq_len = seq_len
