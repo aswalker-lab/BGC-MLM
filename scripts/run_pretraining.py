@@ -9,7 +9,7 @@ database created by bgc_reprocessing.py.
 Usage:
     python scripts/run_pretraining.py <MODEL_NAME> <UNKNOWN_THRESHOLD> <MAX_BGC_LENGTH> \
         <D_MODEL> <N_LAYERS> <HEADS> <DROPOUT> <BATCH_SIZE> <DATABASE_FILE> \
-        [--seed 0] [--thread_count 8] [--epochs 50] [--train_fraction 0.9] \n        [--log_freq 100]
+        [--seed 0] [--thread_count 8] [--epochs 50] [--train_fraction 0.9] \n        [--log_freq 100] [--num_workers N]
 
 Outputs (written to the current directory unless MODEL_NAME includes a path):
     <MODEL_NAME>                                    model state_dict

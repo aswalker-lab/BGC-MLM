@@ -289,6 +289,26 @@ class BGCMetricLightningModule(BaseLightningModule):
         return loss
 
 
+def available_cpu_count():
+    """
+    Number of CPUs this process may use. On Linux, sched_getaffinity respects
+    limits set by Slurm (--cpus-per-task), Colab and containers; os.cpu_count()
+    would report every core on the node. This is the same count PyTorch's
+    DataLoader uses for its "suggested max number of worker" warning.
+    """
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            return len(os.sched_getaffinity(0))
+        except OSError:
+            pass
+    return os.cpu_count() or 1
+
+
+def default_num_workers(max_workers=4):
+    """ DataLoader workers: one per available CPU, capped at max_workers (the previous fixed value). """
+    return max(0, min(max_workers, available_cpu_count()))
+
+
 class LossHistoryCallback(pl.Callback):
     """
     Reproduces the loss bookkeeping of the original MLMTrainer: one entry per
@@ -379,6 +399,9 @@ class BGCTrainer:
         self.training_datasets_file = self.args_dict["training_datasets_file"]
         self.model_name = self.args_dict["model_name"]
         self.epochs = self.args_dict.get("epochs", 50)
+        # None -> choose automatically from the CPUs available on this system
+        num_workers = self.args_dict.get("num_workers")
+        self.num_workers = default_num_workers() if num_workers is None else num_workers
         
         self.bgc_tokens = None
         self.padded_bgcs = None
@@ -515,19 +538,21 @@ class BGCTrainer:
         if self.train_set is None or self.mlm is None:
              raise ValueError("Data or Model not initialized.")
 
+        print(f"DataLoader workers: {self.num_workers} ({available_cpu_count()} CPUs available)")
+
         train_loader = DataLoader(
             self.train_set, 
             batch_size=self.args_dict["batch_size"], 
             shuffle=True, 
             pin_memory=True,
-            num_workers=4
+            num_workers=self.num_workers
         )
         # Original validated with a fixed batch size of 64
         val_loader = DataLoader(
             self.val_set,
             batch_size=64,
             shuffle=False,
-            num_workers=4
+            num_workers=self.num_workers
         )
 
         # Initialize Lightning Module

@@ -42,6 +42,7 @@ ARGUMENT_MAP = {
     # Optional arguments
     "seed":                 {"type": int, "default": 0, "help": "Random seed"},
     "thread_count":         {"type": int, "default": 8, "help": "Number of CPU threads for torch"},
+    "num_workers":          {"type": int, "default": None, "help": "DataLoader worker processes (default: automatic, up to 4)"},
     "log_freq":             {"type": int, "default": 100, "help": "Print training loss every N batches"},
     "model_output":         {"type": str, "help": "Output name for classifier"},
     "epochs":               {"type": int, "default": 50, "help": "Number of epochs"},
@@ -245,6 +246,7 @@ SCRIPT_ARGS_MAP = {
         "--seed",
         "--thread_count",
         "--log_freq",
+        "--num_workers",
         "--epochs",
         "--train_fraction",
     ],
