@@ -296,11 +296,17 @@ class LossHistoryCallback(pl.Callback):
     val_loss_list (mean of per-batch validation losses). Optionally calls
     write_fn after the epochs listed in write_epochs (the original script wrote
     the loss file after epochs 10 and 25 and again at the end of training).
+
+    Also prints a progress line every log_freq training batches, in the same
+    format as the original MLMTrainer (which used log_freq=10). The Lightning
+    progress bar is disabled in BGCTrainer.train, because in Colab and Slurm logs
+    it can print a line for every batch.
     """
-    def __init__(self, write_fn=None, write_epochs=(10, 25)):
+    def __init__(self, write_fn=None, write_epochs=(10, 25), log_freq=100):
         super().__init__()
         self.write_fn = write_fn
         self.write_epochs = set(write_epochs)
+        self.log_freq = log_freq
         self.train_loss_list = []
         self.val_loss_list = []
         self._train_sum, self._train_n = 0.0, 0
@@ -311,8 +317,17 @@ class LossHistoryCallback(pl.Callback):
 
     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
         loss = outputs["loss"] if isinstance(outputs, dict) else outputs
-        self._train_sum += loss.item()
+        loss = loss.item()
+        self._train_sum += loss
         self._train_n += 1
+        if self.log_freq and batch_idx % self.log_freq == 0:
+            post_fix = {
+                "epoch": trainer.current_epoch,
+                "iter": batch_idx,
+                "avg_loss": self._train_sum / self._train_n,
+                "loss": loss
+            }
+            print(str(post_fix), flush=True)
 
     def on_validation_epoch_start(self, trainer, pl_module):
         self._val_sum, self._val_n = 0.0, 0
@@ -332,7 +347,7 @@ class LossHistoryCallback(pl.Callback):
         val_loss = self._val_sum / max(self._val_n, 1)
         self.train_loss_list.append(train_loss)
         self.val_loss_list.append(val_loss)
-        print(f"EP{epoch}, train: avg_loss={train_loss}, val_loss={val_loss}")
+        print(f"EP{epoch}, train: avg_loss={train_loss}, val_loss={val_loss}", flush=True)
         if self.write_fn is not None and epoch in self.write_epochs:
             self.write_fn(self.train_loss_list, self.val_loss_list)
 
@@ -523,7 +538,11 @@ class BGCTrainer:
             warmup_steps=1000 # Configurable?
         )
 
-        self.loss_history = LossHistoryCallback(write_fn=self.write_loss_file, write_epochs=(10, 25))
+        self.loss_history = LossHistoryCallback(
+            write_fn=self.write_loss_file,
+            write_epochs=(10, 25),
+            log_freq=self.args_dict.get("log_freq", 100)
+        )
 
         # Initialize Trainer
         trainer = pl.Trainer(
@@ -532,7 +551,8 @@ class BGCTrainer:
             devices=1,
             enable_checkpointing=True,
             default_root_dir=os.getcwd(),
-            callbacks=[self.loss_history]
+            callbacks=[self.loss_history],
+            enable_progress_bar=False  # replaced by LossHistoryCallback's every-log_freq-batches output
         )
 
         print("Starting Training with PyTorch Lightning...")

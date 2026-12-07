@@ -42,6 +42,7 @@ ARGUMENT_MAP = {
     # Optional arguments
     "seed":                 {"type": int, "default": 0, "help": "Random seed"},
     "thread_count":         {"type": int, "default": 8, "help": "Number of CPU threads for torch"},
+    "log_freq":             {"type": int, "default": 100, "help": "Print training loss every N batches"},
     "model_output":         {"type": str, "help": "Output name for classifier"},
     "epochs":               {"type": int, "default": 50, "help": "Number of epochs"},
     "train_fraction":       {"type": float, "default": 0.9, "help": "Fraction to use for training"},
@@ -243,6 +244,7 @@ SCRIPT_ARGS_MAP = {
         "training_datasets_file",
         "--seed",
         "--thread_count",
+        "--log_freq",
         "--epochs",
         "--train_fraction",
     ],
