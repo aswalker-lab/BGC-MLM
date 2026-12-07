@@ -1,10 +1,71 @@
 # -*- coding: utf-8 -*-
 
 import os
+import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader
 
 import sqlite3
+from contextlib import closing
+
+
+def load_token_id_matrix(db_path, token_list, max_bgc_length):
+    """
+    Reads RegionSequences.tokenized_sequence from a database created by
+    bgc_reprocessing.py and encodes each BGC as token indices (as in the
+    original BGC_MLM_train.py / topKPrediction.py):
+        CLS + tokens + SEP, padded with PAD to max_bgc_length
+        tokens not in token_list -> UNK
+        BGCs with len(tokens) + 2 > max_bgc_length are skipped
+    Rows are encoded as they are read, so the token strings are never all in
+    memory at once.
+
+    Args:
+        db_path (str): Path to the SQLite database.
+        token_list (list): Vocabulary; must contain PAD (index 0), CLS, SEP, UNK.
+        max_bgc_length (int): Sequence length including CLS/SEP.
+
+    Returns:
+        padded_bgcs (np.ndarray): int32 array (n_bgcs, max_bgc_length).
+        n_loaded (int): Number of non-empty sequences read (before the length filter).
+    """
+    if not os.path.isfile(db_path):
+        raise FileNotFoundError(f"Database not found: {db_path}")
+
+    token_to_id = {t: i for i, t in enumerate(token_list)}
+    pad_id, cls_id, sep_id, unk_id = (token_to_id[t] for t in ("PAD", "CLS", "SEP", "UNK"))
+    assert pad_id == 0, "PAD must have index 0 (ignore_index of the loss, padding_idx of the embedding)"
+    max_body = max_bgc_length - 2
+
+    n_loaded = 0
+    encoded = []
+    try:
+        with closing(sqlite3.connect(db_path)) as conn:
+            cursor = conn.execute(
+                "SELECT tokenized_sequence FROM RegionSequences "
+                "WHERE tokenized_sequence IS NOT NULL AND tokenized_sequence != ''"
+            )
+            for (tokenized_seq,) in cursor:
+                # bgc_reprocessing.py joins tokens with ", " -> split on "," and strip whitespace
+                tokens = [t.strip() for t in tokenized_seq.split(",") if t.strip()]
+                if not tokens:
+                    continue
+                n_loaded += 1
+                if len(tokens) > max_body:
+                    continue
+                encoded.append(np.array(
+                    [cls_id] + [token_to_id.get(t, unk_id) for t in tokens] + [sep_id],
+                    dtype=np.int32
+                ))
+    except sqlite3.Error as e:
+        raise RuntimeError(f"Failed to load data from SQLite database {db_path}: {e}") from e
+
+    # One int32 array (PAD = 0) instead of lists of strings: low memory, and
+    # shared by DataLoader workers without being copied
+    padded_bgcs = np.zeros((len(encoded), max_bgc_length), dtype=np.int32)
+    for i, ids in enumerate(encoded):
+        padded_bgcs[i, :len(ids)] = ids
+    return padded_bgcs, n_loaded
 
 def load_token_list(db_path, unknown_threshold):
     """

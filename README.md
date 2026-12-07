@@ -27,6 +27,16 @@ Optional arguments: `--seed` (default 0), `--thread_count` (default 8), `--epoch
 - BGCs with more than `<MAX_BGC_LENGTH> - 2` tokens are skipped.
 - Outputs: the model weights (`<OUTPUT_NAME>`), the vocabulary (`token_list_<UNKNOWN_THRESHOLD>_<MAX_BGC_LENGTH>.txt`), per-epoch losses (`loss_file_<OUTPUT_NAME>.txt`, format `epoch,train_loss,val_loss`) and Lightning checkpoints/logs (`lightning_logs/`).
 
+#### Evaluating a pretrained model (top-K accuracy and pseudo-perplexity)
+Run from the repository root, in the directory containing the `token_list_<UNKNOWN_THRESHOLD>_<MAX_BGC_LENGTH>.txt` written by pretraining (or pass `--token_list_file`):
+```console
+python topKPrediction.py <MODEL_FILE> <UNKNOWN_THRESHOLD> <MAX_BGC_LENGTH> <D_MODEL> <N_LAYERS> <HEADS> <DROPOUT> <BATCH_SIZE> <DATABASE_FILE> --eval_split val
+```
+Each token of each BGC is masked in turn and predicted from the rest of the BGC.
+- `--eval_split`: `all` (default, every BGC in the database), or `val`/`train` to evaluate the validation/training split made by `run_pretraining.py`. This needs the same database, `--seed` and `--train_fraction`. `all` on the pretraining database includes BGCs the model was trained on.
+- `--max_bgcs N`: evaluate a random subset of N BGCs.
+- Outputs, written next to `<MODEL_FILE>`: `_topK_accuracy.csv` and `_accuracy_by_position.csv` (original formats), `_pseudo_perplexity.csv` (pseudo-perplexity overall and for PFAM tokens only, plus token-level accuracy) and `_metrics_by_position.csv`.
+
 ### Testing
 Run tests using pytest:
  ```console

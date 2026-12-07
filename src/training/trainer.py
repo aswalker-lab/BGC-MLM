@@ -23,6 +23,7 @@ from ..models.factory import (
     )
 from ..models.architecture import BGC_MLM, MLM
 from ..data.wrappers import MLMTokenIdDataset
+from ..data.loading import load_token_id_matrix
 
 
 class BaseLightningModule(pl.LightningModule):
@@ -455,71 +456,40 @@ class BGCTrainer:
 
         try:
             with closing(sqlite3.connect(db_path)) as conn:
-                cursor = conn.cursor()
                 # PFAM vocabulary: domains rarer than unknown_threshold become UNK
-                cursor.execute(
+                pfam_tokens = [row[0] for row in conn.execute(
                     "SELECT PFAM FROM TokenList WHERE prevalence >= ? ORDER BY PFAM",
                     (self.unknown_threshold,)
-                )
-                pfam_tokens = [row[0] for row in cursor.fetchall()]
-
-                if not pfam_tokens:
-                    print(f"Warning: no PFAM tokens in TokenList with prevalence >= {self.unknown_threshold}; "
-                          "all domains will map to UNK.")
-
-                # Vocabulary: special tokens, then structural tokens added by bgc_reprocessing.py
-                # (not stored in TokenList), then PFAM domains
-                self.token_list = (
-                    ["PAD", "CLS", "SEP", "MASK", "UNK"]
-                    + self.STRUCTURAL_TOKENS
-                    + [t for t in pfam_tokens if t not in self.STRUCTURAL_TOKENS]
-                )
-                token_to_id = {t: i for i, t in enumerate(self.token_list)}
-                pad_id, cls_id, sep_id, unk_id = (token_to_id[t] for t in ("PAD", "CLS", "SEP", "UNK"))
-                assert pad_id == 0, "PAD must have index 0 (ignore_index of the loss, padding_idx of the embedding)"
-
-                # Rows are converted to token indices as they are read, so the token strings
-                # are never all held in memory at once.
-                # As in the original script: skip BGCs that do not fit in max_bgc_length
-                # with CLS/SEP added and map tokens below the threshold to UNK.
-                max_body = self.max_bgc_length - 2
-                n_loaded = 0
-                encoded = []
-                cursor.execute(
-                    "SELECT tokenized_sequence FROM RegionSequences "
-                    "WHERE tokenized_sequence IS NOT NULL AND tokenized_sequence != ''"
-                )
-                for (tokenized_seq,) in cursor:
-                    # bgc_reprocessing.py joins tokens with ", " -> split on "," and strip whitespace
-                    tokens = [t.strip() for t in tokenized_seq.split(",") if t.strip()]
-                    if not tokens:
-                        continue
-                    n_loaded += 1
-                    if len(tokens) > max_body:
-                        continue
-                    encoded.append(np.array(
-                        [cls_id] + [token_to_id.get(t, unk_id) for t in tokens] + [sep_id],
-                        dtype=np.int32
-                    ))
+                )]
         except sqlite3.Error as e:
             raise RuntimeError(f"Failed to load data from SQLite database {db_path}: {e}") from e
+
+        if not pfam_tokens:
+            print(f"Warning: no PFAM tokens in TokenList with prevalence >= {self.unknown_threshold}; "
+                  "all domains will map to UNK.")
+
+        # Vocabulary: special tokens, then structural tokens added by bgc_reprocessing.py
+        # (not stored in TokenList), then PFAM domains
+        self.token_list = (
+            ["PAD", "CLS", "SEP", "MASK", "UNK"]
+            + self.STRUCTURAL_TOKENS
+            + [t for t in pfam_tokens if t not in self.STRUCTURAL_TOKENS]
+        )
+
+        # As in the original script: skip BGCs that do not fit in max_bgc_length with
+        # CLS/SEP added, map tokens below the threshold to UNK, and pad. Stored as one
+        # int32 array of token indices (see load_token_id_matrix).
+        self.padded_bgcs, n_loaded = load_token_id_matrix(db_path, self.token_list, self.max_bgc_length)
 
         print(f"Successfully loaded {n_loaded} sequences from SQLite database.")
         if n_loaded == 0:
             raise ValueError("No sequences loaded from the database. Cannot proceed without data.")
-        print(str(len(encoded)) + " BGCs under length threshold")
+        print(str(len(self.padded_bgcs)) + " BGCs under length threshold")
         print(str(len(self.token_list)) + " tokens past count threshold")
-        if not encoded:
+        if len(self.padded_bgcs) == 0:
             raise ValueError(f"No BGCs fit within max_bgc_length={self.max_bgc_length}.")
 
         self.write_token_list()
-
-        # Pad into a single int32 array (PAD = 0). One array instead of lists of strings
-        # keeps memory low and is shared by DataLoader workers without being copied.
-        self.padded_bgcs = np.zeros((len(encoded), self.max_bgc_length), dtype=np.int32)
-        for i, ids in enumerate(encoded):
-            self.padded_bgcs[i, :len(ids)] = ids
-        del encoded
 
         self.dataset = MLMTokenIdDataset(self.padded_bgcs, self.token_list, seq_len=self.max_bgc_length)
         train_fraction = self.args_dict.get("train_fraction", 0.9)
