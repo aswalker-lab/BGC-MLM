@@ -202,6 +202,43 @@ class BGCClassificationDatasets(Dataset):
         bgc_object = self.makeItem(bgc, self.token_list, classification)
         return bgc_object
 
+class BGCClassificationTokenIdDataset(Dataset):
+    """
+    Token-index version of BGCClassificationDatasets for the database pipeline.
+
+    data: int32 numpy array (n_bgcs, seq_len) of token indices including CLS/SEP/PAD
+    (src.data.loading.load_labeled_token_id_matrix). classifications: (n_bgcs, n_tasks)
+    0/1 labels. Returns the same keys as BGCClassificationDatasets:
+        bert_input            token indices (no masking)
+        bert_label            token indices with CLS/SEP/PAD set to 0 (unused by the classifier)
+        classification_label  0/1 labels
+    Unlike BGCClassificationDatasets, tensors stay on the CPU (moving them to CUDA
+    inside __getitem__ breaks DataLoader worker processes); Lightning moves batches.
+    """
+    def __init__(self, data, token_list, classifications, seq_len=20):
+        self.seq_len = seq_len
+        self.token_list = token_list
+        self.lines = data
+        self.classifications = classifications
+        self.corpus_lines = len(data)
+        self.special_ids = torch.tensor([token_list.index(t) for t in ("PAD", "CLS", "SEP")])
+
+    def __len__(self):
+        return self.corpus_lines
+
+    def get_sent(self, index):
+        return self.lines[index]
+
+    def get_classification(self, index):
+        return self.classifications[index]
+
+    def __getitem__(self, item):
+        bert_input = torch.as_tensor(self.get_sent(item), dtype=torch.long)
+        bert_label = torch.where(torch.isin(bert_input, self.special_ids), torch.zeros_like(bert_input), bert_input)
+        classification_label = torch.as_tensor(self.get_classification(item), dtype=torch.long)
+        return {"bert_input": bert_input, "bert_label": bert_label, "classification_label": classification_label}
+
+
 class BGCRegressionDatasets(Dataset):
     def __init__(self, data, token_list, values, seq_len=20):
         self.seq_len = seq_len

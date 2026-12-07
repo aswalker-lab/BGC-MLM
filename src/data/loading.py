@@ -9,6 +9,37 @@ import sqlite3
 from contextlib import closing
 
 
+def _token_encoder(token_list, max_bgc_length):
+    """
+    Returns encode(tokenized_seq) -> (n_tokens, int32 array or None), the encoding
+    used for pretraining (as in the original scripts):
+        CLS + tokens + SEP; tokens not in token_list -> UNK
+        None if len(tokens) + 2 > max_bgc_length (BGC skipped) or there are no tokens
+    """
+    token_to_id = {t: i for i, t in enumerate(token_list)}
+    pad_id, cls_id, sep_id, unk_id = (token_to_id[t] for t in ("PAD", "CLS", "SEP", "UNK"))
+    assert pad_id == 0, "PAD must have index 0 (ignore_index of the loss, padding_idx of the embedding)"
+    max_body = max_bgc_length - 2
+
+    def encode(tokenized_seq):
+        # bgc_reprocessing.py joins tokens with ", " -> split on "," and strip whitespace
+        tokens = [t.strip() for t in tokenized_seq.split(",") if t.strip()]
+        if not tokens or len(tokens) > max_body:
+            return len(tokens), None
+        return len(tokens), np.array(
+            [cls_id] + [token_to_id.get(t, unk_id) for t in tokens] + [sep_id], dtype=np.int32)
+    return encode
+
+
+def _pad(encoded, max_bgc_length):
+    """ One int32 array (PAD = 0) instead of lists of strings: low memory, and shared by
+    DataLoader workers without being copied. """
+    padded_bgcs = np.zeros((len(encoded), max_bgc_length), dtype=np.int32)
+    for i, ids in enumerate(encoded):
+        padded_bgcs[i, :len(ids)] = ids
+    return padded_bgcs
+
+
 def load_token_id_matrix(db_path, token_list, max_bgc_length):
     """
     Reads RegionSequences.tokenized_sequence from a database created by
@@ -31,11 +62,7 @@ def load_token_id_matrix(db_path, token_list, max_bgc_length):
     """
     if not os.path.isfile(db_path):
         raise FileNotFoundError(f"Database not found: {db_path}")
-
-    token_to_id = {t: i for i, t in enumerate(token_list)}
-    pad_id, cls_id, sep_id, unk_id = (token_to_id[t] for t in ("PAD", "CLS", "SEP", "UNK"))
-    assert pad_id == 0, "PAD must have index 0 (ignore_index of the loss, padding_idx of the embedding)"
-    max_body = max_bgc_length - 2
+    encode = _token_encoder(token_list, max_bgc_length)
 
     n_loaded = 0
     encoded = []
@@ -46,26 +73,100 @@ def load_token_id_matrix(db_path, token_list, max_bgc_length):
                 "WHERE tokenized_sequence IS NOT NULL AND tokenized_sequence != ''"
             )
             for (tokenized_seq,) in cursor:
-                # bgc_reprocessing.py joins tokens with ", " -> split on "," and strip whitespace
-                tokens = [t.strip() for t in tokenized_seq.split(",") if t.strip()]
-                if not tokens:
+                n_tokens, ids = encode(tokenized_seq)
+                if n_tokens == 0:
                     continue
                 n_loaded += 1
-                if len(tokens) > max_body:
-                    continue
-                encoded.append(np.array(
-                    [cls_id] + [token_to_id.get(t, unk_id) for t in tokens] + [sep_id],
-                    dtype=np.int32
-                ))
+                if ids is not None:
+                    encoded.append(ids)
     except sqlite3.Error as e:
         raise RuntimeError(f"Failed to load data from SQLite database {db_path}: {e}") from e
 
-    # One int32 array (PAD = 0) instead of lists of strings: low memory, and
-    # shared by DataLoader workers without being copied
-    padded_bgcs = np.zeros((len(encoded), max_bgc_length), dtype=np.int32)
-    for i, ids in enumerate(encoded):
-        padded_bgcs[i, :len(ids)] = ids
-    return padded_bgcs, n_loaded
+    return _pad(encoded, max_bgc_length), n_loaded
+
+
+def bgc_name_candidates(row_id, refseq_assembly, locus, region):
+    """
+    Names a RegionSequences row can be referred to by in a label file, most specific
+    first. For a row with locus "BGC0000002.1", region 1 these are:
+        BGC0000002.1.region001, BGC0000002.1_region001, BGC0000002.region001,
+        BGC0000002_region001, BGC0000002.1, BGC0000002, <row id>
+    and the same with refseq_assembly in place of locus (skipped when "UNKNOWN").
+    The version suffix (".1") is dropped so MIBiG IDs such as "BGC0000002" match.
+    """
+    bases = []
+    for b in (locus, refseq_assembly):
+        if b and b != "UNKNOWN":
+            bases.append(b)
+            head, _, tail = b.rpartition(".")
+            if head and tail.isdigit():
+                bases.append(head)
+    names = []
+    if region is not None:
+        for b in bases:
+            names += [f"{b}.region{int(region):03d}", f"{b}_region{int(region):03d}"]
+    names += bases
+    names.append(str(row_id))
+    return names
+
+
+def load_labeled_token_id_matrix(db_path, token_list, max_bgc_length, labels, allowed_names=None):
+    """
+    Loads the BGCs that have labels (classification/regression tasks), encoded exactly
+    as for pretraining (see load_token_id_matrix).
+
+    The original scripts matched label-file IDs to token file names. Here each database
+    row is matched to the first of bgc_name_candidates(...) that is a key of `labels`
+    (and of `allowed_names`, if given, like the original FILE_WITH_BGC_LIST). Rows are
+    read in id order; each label ID is used once (the first matching row), as the
+    original used one token file per ID.
+
+    Args:
+        labels (dict): bgc_id -> label list (from parse_classification_file etc.)
+        allowed_names (set or None): restrict to these bgc_ids.
+
+    Returns:
+        padded_bgcs (np.ndarray): int32 (n_bgcs, max_bgc_length)
+        bgc_names (list): label ID of each row of padded_bgcs
+        stats (dict): matched / too_long / duplicate_matches / unmatched_labels counts
+    """
+    if not os.path.isfile(db_path):
+        raise FileNotFoundError(f"Database not found: {db_path}")
+    encode = _token_encoder(token_list, max_bgc_length)
+    wanted = set(labels) if allowed_names is None else set(labels) & set(allowed_names)
+
+    used = set()
+    encoded, bgc_names = [], []
+    stats = {"matched": 0, "too_long": 0, "duplicate_matches": 0}
+    try:
+        with closing(sqlite3.connect(db_path)) as conn:
+            cursor = conn.execute(
+                "SELECT id, refseq_assembly, locus, region, tokenized_sequence FROM RegionSequences "
+                "WHERE tokenized_sequence IS NOT NULL AND tokenized_sequence != '' ORDER BY id"
+            )
+            for row_id, refseq, locus, region, tokenized_seq in cursor:
+                name = next((n for n in bgc_name_candidates(row_id, refseq, locus, region) if n in wanted), None)
+                if name is None:
+                    continue
+                if name in used:
+                    stats["duplicate_matches"] += 1
+                    continue
+                n_tokens, ids = encode(tokenized_seq)
+                if n_tokens == 0:
+                    continue
+                used.add(name)
+                stats["matched"] += 1
+                if ids is None:
+                    stats["too_long"] += 1
+                    continue
+                encoded.append(ids)
+                bgc_names.append(name)
+    except sqlite3.Error as e:
+        raise RuntimeError(f"Failed to load data from SQLite database {db_path}: {e}") from e
+
+    stats["unmatched_labels"] = len(wanted - used)
+    return _pad(encoded, max_bgc_length), bgc_names, stats
+
 
 def load_token_list(db_path, unknown_threshold):
     """

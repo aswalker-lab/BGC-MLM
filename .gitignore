@@ -13,3 +13,4 @@ PRETRAINING_CHANGES.txt
 notebooks/test_run_pretraining_colab.ipynb
 notebooks/.ipynb_checkpoints/test_run_pretraining_colab-checkpoint.ipynb
 train_bgc_embeddings.zip
+*.txt

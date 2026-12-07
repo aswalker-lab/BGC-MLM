@@ -37,6 +37,16 @@ Each token of each BGC is masked in turn and predicted from the rest of the BGC.
 - `--max_bgcs N`: evaluate a random subset of N BGCs.
 - Outputs, written next to `<MODEL_FILE>`: `_topK_accuracy.csv` and `_accuracy_by_position.csv` (original formats), `_pseudo_perplexity.csv` (pseudo-perplexity overall and for PFAM tokens only, plus token-level accuracy) and `_metrics_by_position.csv`.
 
+#### Fine-tuning: multilabel classification
+Fine-tunes a classifier on top of a pretrained model (reproduces `classificationTask.py` from the original repo). Run from the directory containing the pretraining `token_list_<UNKNOWN_THRESHOLD>_<MAX_BGC_LENGTH>.txt` (or pass `--token_list_file`):
+```console
+python scripts/run_classification.py <PRETRAINED_MODEL> <UNKNOWN_THRESHOLD> <MAX_BGC_LENGTH> <D_MODEL> <N_LAYERS> <HEADS> <DROPOUT> <BATCH_SIZE> <DATABASE_FILE> <CLASSIFICATION_LABELS_FILE>
+```
+- `<DATABASE_FILE>`: SQLite database made by `bgc_reprocessing.py` from the labeled BGCs' GenBank files.
+- `<CLASSIFICATION_LABELS_FILE>`: CSV with header `bgc_id,<class1>,<class2>,...` and 0/1 labels. `bgc_id` is matched to the database by locus/region (e.g. MIBiG IDs such as `BGC0000002` match locus `BGC0000002.1`). The script prints how many IDs were matched and not found.
+- Options: `--freeze 0` (fine-tune the encoder too; default frozen), `--epochs` (50), `--use_pos_weights 0` (no class weighting), `--write_metrics 0`, `--train_fraction` (0.9), `--model_output` (default `classification`), `--bgc_list FILE` (only use the BGC IDs listed), `--from_scratch`, `--evaluate_only`.
+- Outputs: classifier weights `<PRETRAINED_MODEL>_<model_output>`, `classification_loss_file.txt` and per-class train/val metrics `<PRETRAINED_MODEL>_<model_output>_metrics.csv`.
+
 ### Testing
 Run tests using pytest:
  ```console
@@ -55,3 +65,14 @@ Change the paths for INPUT_FILE, OUTPUT_FILE, and VENV_SOURCE to the respective 
 - For the input file use a text file where each line is the path to a gbk file. These files must have the terms "genomic" for full genome files containing metadata for species, taxon, source, and strain; or "region" for files with the region specific PFAM domains.
 - For the output file give the name and path where you want the new database to be created.
 - For the Venv give the path to the virtual environment created for the project.
+
+#### Databases for fine-tuning BGCs (e.g. MIBiG)
+Fine-tuning BGCs must be processed in `finetune` mode, with the pretraining database as reference:
+```console
+python bgc_reprocessing.py --mode finetune --reference_db <PRETRAINING_DATABASE> --input <FILE_WITH_GBK_PATHS> --output <OUTPUT_DATABASE>
+```
+- Every file in the input list is one BGC (antiSMASH-annotated GenBank, any file name, e.g. `BGC0000032.gbk`). The file name without extension is stored as the BGC ID (`locus` column) and must match the `bgc_id` values of the label files. Only list BGC files, not whole-genome files. Train and test BGCs can go in the same database; the label files select which BGCs are used.
+- Overlapping PFAM domains are resolved using the PFAM prevalence of the pretraining database, and its `TokenList` is copied into the new database, so BGCs are tokenized exactly as for pretraining. The default (`pretrain`) mode only reads files with "region" in their name and would produce an empty database from MIBiG files.
+- `UNK` is not assigned by this script. It is applied when training/evaluating, from the pretraining `token_list_*.txt` file.
+- Files that cannot be read or have no PFAM domains are listed in `<OUTPUT_DATABASE>.skipped.txt`. The script also prints the token-length distribution and how many BGCs fit common `max_bgc_length` values. BGCs longer than the pretrained model's `max_bgc_length - 2` are skipped during fine-tuning.
+- The output database must not already exist.

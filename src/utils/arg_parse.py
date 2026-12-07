@@ -17,7 +17,7 @@ ARGUMENT_MAP = {
     "heads":                {"type": int, "help": "Number of attention heads (e.g. 8)"},
     "dropout":              {"type": float, "help": "Dropout rate (e.g. 0.1)"},
     "batch_size":           {"type": int, "help": "Batch size"},
-    "data_set":             {"type": str, "help": "Path to dataset file with features"},
+    "data_set":             {"type": str, "help": "Path to dataset file with features (SQLite database from bgc_reprocessing.py for the database-based scripts)"},
     "training_datasets_file": {"type": str, "help": "Path to SQLite database created by bgc_reprocessing.py"},
     
     # Inference/Similarity arguments
@@ -59,7 +59,9 @@ ARGUMENT_MAP = {
     "output":               {"help": "Output HTML file", "default": "bgc_visualization.html"},
     "evaluate_only":        {"action": "store_true", "help": "Skip training and run evaluation"},
     "from_scratch":         {"action": "store_true", "help": "Train from scratch instead of loading pretrained"},
-    "use_pos_weights":      {"action": "store_true", "help": "Use positive weights for loss"},
+    "use_pos_weights":      {"type": int, "default": 1, "help": "If 0, set all positive-class weights to 1 (original default: 1 = use weights)"},
+    "write_metrics":        {"type": int, "default": 1, "help": "If 0, do not compute metrics after training"},
+    "bgc_list":             {"type": str, "default": None, "help": "Optional file with one BGC ID per line; only these BGCs are used"},
     
 }
 
@@ -268,16 +270,19 @@ SCRIPT_ARGS_MAP = {
         "heads",
         "dropout",
         "batch_size",
-        "data_set",
+        "data_set",             # SQLite database from bgc_reprocessing.py
         "classification_file",
-        "token_path",
         "--seed",
-        "--model_output", # Used for saving
+        "--model_output",       # Used for saving (default "classification")
         "--freeze",
         "--epochs",
         "--use_pos_weights",
-        # "--write_metrics", # Implied or handled by metrics code
+        "--write_metrics",
         "--train_fraction",
+        "--bgc_list",
+        "--token_list_file",
+        "--num_workers",
+        "--log_freq",
         "--evaluate_only",
         "--from_scratch",
     ],
