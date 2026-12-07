@@ -17,6 +17,16 @@ Using the pip-tools package (which can be installed with pip install pip-tools) 
 ### Training
 Use scripts from the `scripts/` directory to train the model with settings and inputs desired.
 
+#### Pretraining with a masked language task
+Masked pretraining (PyTorch Lightning) reads the SQLite database created by `bgc_reprocessing.py` (see Dataset Creation below):
+```console
+python scripts/run_pretraining.py <OUTPUT_NAME> <UNKNOWN_THRESHOLD> <MAX_BGC_LENGTH> <D_MODEL> <N_LAYERS> <HEADS> <DROPOUT> <BATCH_SIZE> <DATABASE_FILE>
+```
+Optional arguments: `--seed` (default 0), `--thread_count` (default 8), `--epochs` (default 50), `--train_fraction` (default 0.9).
+- PFAM domains found in fewer than `<UNKNOWN_THRESHOLD>` regions (the `prevalence` column of the `TokenList` table) are replaced with `UNK`.
+- BGCs with more than `<MAX_BGC_LENGTH> - 2` tokens are skipped.
+- Outputs: the model weights (`<OUTPUT_NAME>`), the vocabulary (`token_list_<UNKNOWN_THRESHOLD>_<MAX_BGC_LENGTH>.txt`), per-epoch losses (`loss_file_<OUTPUT_NAME>.txt`, format `epoch,train_loss,val_loss`) and Lightning checkpoints/logs (`lightning_logs/`).
+
 ### Testing
 Run tests using pytest:
  ```console

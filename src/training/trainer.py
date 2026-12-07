@@ -5,6 +5,8 @@
 import os
 import math
 import random
+import sqlite3
+from contextlib import closing
 import numpy as np
 from pathlib import Path
 
@@ -20,6 +22,7 @@ from ..models.factory import (
         cosine_distance_matrix
     )
 from ..models.architecture import BGC_MLM, MLM
+from ..data.wrappers import MLMDataset
 
 
 class BaseLightningModule(pl.LightningModule):
@@ -286,12 +289,65 @@ class BGCMetricLightningModule(BaseLightningModule):
         return loss
 
 
+class LossHistoryCallback(pl.Callback):
+    """
+    Reproduces the loss bookkeeping of the original MLMTrainer: one entry per
+    epoch in train_loss_list (mean of per-batch training losses) and
+    val_loss_list (mean of per-batch validation losses). Optionally calls
+    write_fn after the epochs listed in write_epochs (the original script wrote
+    the loss file after epochs 10 and 25 and again at the end of training).
+    """
+    def __init__(self, write_fn=None, write_epochs=(10, 25)):
+        super().__init__()
+        self.write_fn = write_fn
+        self.write_epochs = set(write_epochs)
+        self.train_loss_list = []
+        self.val_loss_list = []
+        self._train_sum, self._train_n = 0.0, 0
+        self._val_sum, self._val_n = 0.0, 0
+
+    def on_train_epoch_start(self, trainer, pl_module):
+        self._train_sum, self._train_n = 0.0, 0
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        loss = outputs["loss"] if isinstance(outputs, dict) else outputs
+        self._train_sum += loss.item()
+        self._train_n += 1
+
+    def on_validation_epoch_start(self, trainer, pl_module):
+        self._val_sum, self._val_n = 0.0, 0
+
+    def on_validation_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0):
+        if trainer.sanity_checking:
+            return
+        self._val_sum += outputs.item()
+        self._val_n += 1
+
+    def on_validation_epoch_end(self, trainer, pl_module):
+        # Validation runs once at the end of each training epoch, after all training batches
+        if trainer.sanity_checking or self._train_n == 0:
+            return
+        epoch = trainer.current_epoch
+        train_loss = self._train_sum / self._train_n
+        val_loss = self._val_sum / max(self._val_n, 1)
+        self.train_loss_list.append(train_loss)
+        self.val_loss_list.append(val_loss)
+        print(f"EP{epoch}, train: avg_loss={train_loss}, val_loss={val_loss}")
+        if self.write_fn is not None and epoch in self.write_epochs:
+            self.write_fn(self.train_loss_list, self.val_loss_list)
+
+
 class BGCTrainer:
     """
     Class for training a BGC Masked Language Model (MLM).
     Encapsulates data loading, model initialization, training, and saving.
     Refactored to use PyTorch Lightning.
+
+    Lightning port of the original BGC_MLM_train.py pretraining script.
     """
+
+    # Non-PFAM tokens inserted between domains by bgc_reprocessing.py
+    STRUCTURAL_TOKENS = ["<gene>", "<short-gap>", "<long-gap>"]
 
     def __init__(self, args_dict):
         self.args_dict = args_dict
@@ -301,12 +357,13 @@ class BGCTrainer:
 
         torch.manual_seed(self.args_dict["seed"])
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        torch.set_num_threads(self.args_dict['thread_count'])
+        torch.set_num_threads(self.args_dict.get("thread_count", 8))
 
         self.unknown_threshold = self.args_dict["unknown_threshold"]
         self.max_bgc_length = self.args_dict["max_bgc_length"]
         self.training_datasets_file = self.args_dict["training_datasets_file"]
         self.model_name = self.args_dict["model_name"]
+        self.epochs = self.args_dict.get("epochs", 50)
         
         self.bgc_tokens = None
         self.padded_bgcs = None
@@ -315,7 +372,8 @@ class BGCTrainer:
         self.val_set = None
         self.bgc_mlm_model = None
         self.mlm = None
-        self.token_list = ["PAD", "CLS", "SEP", "MASK", "UNK"]
+        self.token_list = None  # set by load_data()
+        self.loss_history = None
 
     def init_model(self):
         if self.token_list is None:
@@ -331,7 +389,112 @@ class BGCTrainer:
         )
 
         self.mlm = MLM(self.bgc_mlm_model, len(self.token_list))
-        # No need to move to device manually with Lightning, but can't hurt if passed to module
+        # Lightning moves the model to the selected device
+        print("Total Parameters:", sum([p.nelement() for p in self.mlm.parameters()]))
+        
+    def load_data(self):
+        """
+        Load tokenized BGC regions from the SQLite database produced by
+        bgc_reprocessing.py, build the vocabulary, and create train/val splits.
+
+        Expected tables (see database_schema.md):
+            TokenList(PFAM, count, prevalence)
+            RegionSequences(..., tokenized_sequence)  -- tokens joined by ", "
+        """
+        db_path = self.training_datasets_file
+        print(f"Loading data from {db_path}")
+
+        # sqlite3.connect silently creates an empty DB if the path is wrong
+        if not os.path.isfile(db_path):
+            raise FileNotFoundError(f"Training database not found: {db_path}")
+
+        try:
+            with closing(sqlite3.connect(db_path)) as conn:
+                cursor = conn.cursor()
+                # PFAM vocabulary: domains rarer than unknown_threshold become UNK
+                cursor.execute(
+                    "SELECT PFAM FROM TokenList WHERE prevalence >= ? ORDER BY PFAM",
+                    (self.unknown_threshold,)
+                )
+                pfam_tokens = [row[0] for row in cursor.fetchall()]
+
+                cursor.execute(
+                    "SELECT tokenized_sequence FROM RegionSequences "
+                    "WHERE tokenized_sequence IS NOT NULL AND tokenized_sequence != ''"
+                )
+                results = cursor.fetchall()
+        except sqlite3.Error as e:
+            raise RuntimeError(f"Failed to load data from SQLite database {db_path}: {e}") from e
+
+        # bgc_reprocessing.py joins tokens with ", " -> split on "," and strip whitespace
+        sequences = []
+        for (tokenized_seq,) in results:
+            tokens = [t.strip() for t in tokenized_seq.split(",") if t.strip()]
+            if tokens:
+                sequences.append(tokens)
+        print(f"Successfully loaded {len(sequences)} sequences from SQLite database.")
+
+        if not sequences:
+            raise ValueError("No sequences loaded from the database. Cannot proceed without data.")
+        if not pfam_tokens:
+            print(f"Warning: no PFAM tokens in TokenList with prevalence >= {self.unknown_threshold}; "
+                  "all domains will map to UNK.")
+
+        # Vocabulary: special tokens, then structural tokens added by bgc_reprocessing.py
+        # (not stored in TokenList), then PFAM domains
+        self.token_list = (
+            ["PAD", "CLS", "SEP", "MASK", "UNK"]
+            + self.STRUCTURAL_TOKENS
+            + [t for t in pfam_tokens if t not in self.STRUCTURAL_TOKENS]
+        )
+        vocab = set(self.token_list)
+
+        # As in the original script: skip BGCs that do not fit in max_bgc_length
+        # with CLS/SEP added, map tokens below the threshold to UNK, then pad
+        self.bgc_tokens = []
+        for seq in sequences:
+            if len(seq) + 2 > self.max_bgc_length:
+                continue
+            self.bgc_tokens.append(
+                ["CLS"] + [t if t in vocab else "UNK" for t in seq] + ["SEP"]
+            )
+        print(str(len(self.bgc_tokens)) + " BGCs under length threshold")
+        print(str(len(self.token_list)) + " tokens past count threshold")
+        if not self.bgc_tokens:
+            raise ValueError(f"No BGCs fit within max_bgc_length={self.max_bgc_length}.")
+
+        self.write_token_list()
+
+        self.padded_bgcs = [
+            bgc + ["PAD"] * (self.max_bgc_length - len(bgc))
+            for bgc in self.bgc_tokens
+        ]
+
+        self.dataset = MLMDataset(self.padded_bgcs, self.token_list, seq_len=self.max_bgc_length)
+        train_fraction = self.args_dict.get("train_fraction", 0.9)
+        n_train = math.floor(train_fraction * len(self.dataset))
+        self.train_set, self.val_set = random_split(
+            self.dataset, [n_train, len(self.dataset) - n_train]
+        )
+        print("train len " + str(len(self.train_set)))
+        print("val len " + str(len(self.val_set)))
+        print("vocab size " + str(len(self.token_list)))
+        print(self.padded_bgcs[0])
+
+    def write_token_list(self):
+        """ Same file name/format as the original script, read by the downstream scripts. """
+        path = "token_list_" + str(self.unknown_threshold) + "_" + str(self.max_bgc_length) + ".txt"
+        with open(path, "w") as outfile:
+            for t in self.token_list:
+                outfile.write(t + "\n")
+        print(f"Token list written to {path}")
+
+    def write_loss_file(self, train_loss_list, val_loss_list):
+        """ Same file name/format as the original script: epoch,train_loss,val_loss """
+        path = "loss_file_" + os.path.basename(str(self.model_name)) + ".txt"
+        with open(path, "w") as loss_outfile:
+            for i in range(0, len(train_loss_list)):
+                loss_outfile.write(str(i) + "," + str(train_loss_list[i]) + "," + str(val_loss_list[i]) + "\n")
 
     def train(self):
         if self.train_set is None or self.mlm is None:
@@ -342,11 +505,12 @@ class BGCTrainer:
             batch_size=self.args_dict["batch_size"], 
             shuffle=True, 
             pin_memory=True,
-            num_workers=4 
+            num_workers=4
         )
+        # Original validated with a fixed batch size of 64
         val_loader = DataLoader(
             self.val_set,
-            batch_size=self.args_dict["batch_size"],
+            batch_size=64,
             shuffle=False,
             num_workers=4
         )
@@ -359,23 +523,28 @@ class BGCTrainer:
             warmup_steps=1000 # Configurable?
         )
 
+        self.loss_history = LossHistoryCallback(write_fn=self.write_loss_file, write_epochs=(10, 25))
+
         # Initialize Trainer
         trainer = pl.Trainer(
-            max_epochs=50,
+            max_epochs=self.epochs,
             accelerator="auto",
             devices=1,
             enable_checkpointing=True,
-            default_root_dir=os.getcwd()
+            default_root_dir=os.getcwd(),
+            callbacks=[self.loss_history]
         )
 
         print("Starting Training with PyTorch Lightning...")
         trainer.fit(pl_module, train_loader, val_loader)
         
-        # Save Model State (Manual save as requested, though checkpoints exist)
+        # Save Model State (Manual save as requested, though checkpoints exist).
+        # Same state_dict keys as the original script, so downstream loaders still work.
         torch.save(self.mlm.state_dict(), self.model_name)
         print(f"Model saved to {self.model_name}")
 
     def save_output(self):
-        # Lightning handles logging, but we can access trainer logs if needed
-        # Or parse TensorBoard/CSV logs.
-        pass
+        """ Write the final loss file (epoch,train_loss,val_loss), as at the end of the original script. """
+        if self.loss_history is None:
+            raise ValueError("No training history. Run train() first.")
+        self.write_loss_file(self.loss_history.train_loss_list, self.loss_history.val_loss_list)

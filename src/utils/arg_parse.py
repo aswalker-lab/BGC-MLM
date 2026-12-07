@@ -18,6 +18,7 @@ ARGUMENT_MAP = {
     "dropout":              {"type": float, "help": "Dropout rate (e.g. 0.1)"},
     "batch_size":           {"type": int, "help": "Batch size"},
     "data_set":             {"type": str, "help": "Path to dataset file with features"},
+    "training_datasets_file": {"type": str, "help": "Path to SQLite database created by bgc_reprocessing.py"},
     
     # Inference/Similarity arguments
     "model_param_file":     {"help": "Path to model parameter file"},
@@ -40,6 +41,7 @@ ARGUMENT_MAP = {
     
     # Optional arguments
     "seed":                 {"type": int, "default": 0, "help": "Random seed"},
+    "thread_count":         {"type": int, "default": 8, "help": "Number of CPU threads for torch"},
     "model_output":         {"type": str, "help": "Output name for classifier"},
     "epochs":               {"type": int, "default": 50, "help": "Number of epochs"},
     "train_fraction":       {"type": float, "default": 0.9, "help": "Fraction to use for training"},
@@ -228,6 +230,21 @@ SCRIPT_ARGS_MAP = {
         "acc",
         "score",
         "--output",
+    ],
+    "run_pretraining": [
+        "model_name",
+        "unknown_threshold",
+        "max_bgc_length",
+        "d_model",
+        "n_layers",
+        "heads",
+        "dropout",
+        "batch_size",
+        "training_datasets_file",
+        "--seed",
+        "--thread_count",
+        "--epochs",
+        "--train_fraction",
     ],
     "run_classification": [
         "model_name",
