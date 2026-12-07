@@ -332,6 +332,14 @@ class LossHistoryCallback(pl.Callback):
         self._train_sum, self._train_n = 0.0, 0
         self._val_sum, self._val_n = 0.0, 0
 
+    def on_train_start(self, trainer, pl_module):
+        # Device the model's weights are on once Lightning has set it up
+        device = pl_module.device
+        msg = f"Training on device: {device}"
+        if device.type == "cuda":
+            msg += f" ({torch.cuda.get_device_name(device)})"
+        print(msg, flush=True)
+
     def on_train_epoch_start(self, trainer, pl_module):
         self._train_sum, self._train_n = 0.0, 0
 
