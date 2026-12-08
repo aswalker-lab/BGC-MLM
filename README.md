@@ -44,8 +44,19 @@ python scripts/run_classification.py <PRETRAINED_MODEL> <UNKNOWN_THRESHOLD> <MAX
 ```
 - `<DATABASE_FILE>`: SQLite database made by `bgc_reprocessing.py` from the labeled BGCs' GenBank files.
 - `<CLASSIFICATION_LABELS_FILE>`: CSV with header `bgc_id,<class1>,<class2>,...` and 0/1 labels. `bgc_id` is matched to the database by locus/region (e.g. MIBiG IDs such as `BGC0000002` match locus `BGC0000002.1`). The script prints how many IDs were matched and not found.
-- Options: `--freeze 0` (fine-tune the encoder too; default frozen), `--epochs` (50), `--use_pos_weights 0` (no class weighting), `--write_metrics 0`, `--train_fraction` (0.9), `--model_output` (default `classification`), `--bgc_list FILE` (only use the BGC IDs listed), `--from_scratch`, `--evaluate_only`.
+- Options: `--freeze 0` (fine-tune the encoder too; default frozen), `--epochs` (50), `--use_pos_weights 0` (no class weighting), `--write_metrics 0`, `--train_fraction` (0.9), `--model_output` (default `classification`), `--bgc_list FILE` (only use the BGC IDs listed), `--from_scratch --freeze 0` (random initialization, no pretrained weights; `--from_scratch` without `--freeze 0` stops with an error, because the random encoder would be frozen), `--evaluate_only`.
 - Outputs: classifier weights `<PRETRAINED_MODEL>_<model_output>`, `classification_loss_file.txt` and per-class train/val metrics `<PRETRAINED_MODEL>_<model_output>_metrics.csv`.
+
+#### Fine-tuning: regression
+Fine-tunes a regression head on top of a pretrained model (reproduces `regressionTask.py` from the original repo; `--from_scratch` and `--evaluate_only` cover `regressionTaksFromScratch.py` and `regressionTaskTest.py`). Run from the directory containing the pretraining `token_list_<UNKNOWN_THRESHOLD>_<MAX_BGC_LENGTH>.txt` (or pass `--token_list_file`):
+```console
+python scripts/run_regression.py <PRETRAINED_MODEL> <UNKNOWN_THRESHOLD> <MAX_BGC_LENGTH> <D_MODEL> <N_LAYERS> <HEADS> <DROPOUT> <BATCH_SIZE> <DATABASE_FILE> <REGRESSION_VALUES_FILE>
+```
+- `<DATABASE_FILE>`: SQLite database made by `bgc_reprocessing.py` (see "Databases for fine-tuning BGCs" below).
+- `<REGRESSION_VALUES_FILE>`: CSV with header `bgc_id,<target1>,<target2>,...` and numeric values. `bgc_id` is matched to the database as for classification.
+- Options: `--freeze 0` (fine-tune the encoder too; default frozen), `--epochs` (default 400, as the original), `--train_fraction` (0.9), `--model_output` (default `regression`), `--bgc_list FILE`, `--from_scratch --freeze 0` (random initialization, as `regressionTaksFromScratch.py`; `--from_scratch` without `--freeze 0` stops with an error), `--evaluate_only` (`<PRETRAINED_MODEL>` is then a trained regression model).
+- Outputs (training): model weights `<PRETRAINED_MODEL>_<model_output>`, `regression_loss_file.txt`, a true-vs-predicted plot per target `<target>.png` (train blue, validation orange), per-target train/val MSE, MAE and Pearson's r in `<PRETRAINED_MODEL>_<model_output>_metrics.csv`, and per-BGC values in `..._predictions.csv`.
+- Outputs (`--evaluate_only`): a summary line per target appended to `<DATABASE>_<REGRESSION_VALUES_FILE>_regression.txt` (`model_name,MAE,MSE,pearsons_r`), plots `<target>_<DATABASE>.png`, and `<MODEL>_<DATABASE>_metrics.csv` / `_predictions.csv`.
 
 ### Testing
 Run tests using pytest:

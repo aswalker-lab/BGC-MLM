@@ -11,7 +11,7 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
-from utils.arg_parse import parse_args
+from utils.arg_parse import parse_args, check_from_scratch_freeze
 
 
 # Shared base positional args used by most scripts
@@ -34,7 +34,6 @@ class TestClassificationArgs:
         """run_classification accepts all positional args matching old classificationTask.py."""
         args_list = BASE_POSITIONAL + [
             "class_file.csv",   # classification_file
-            "tokens/",          # token_path
         ]
         args = parse_args("run_classification", args_list)
         assert args.model_name == "test_model"
@@ -47,13 +46,13 @@ class TestClassificationArgs:
         assert args.batch_size == 4
         assert args.data_set == "test_dataset.db"
         assert args.classification_file == "class_file.csv"
-        assert args.token_path == "tokens/"
+        # The database replaces old classificationTask.py's data_set + token_path
+        assert not hasattr(args, "token_path")
 
     def test_from_scratch_flag(self):
         """--from_scratch flag mirrors classificationTaskFromScratch behavior."""
         args_list = BASE_POSITIONAL + [
             "class_file.csv",
-            "tokens/",
             "--from_scratch",
         ]
         args = parse_args("run_classification", args_list)
@@ -63,7 +62,6 @@ class TestClassificationArgs:
         """--evaluate_only flag mirrors classificationTaskTest behavior."""
         args_list = BASE_POSITIONAL + [
             "class_file.csv",
-            "tokens/",
             "--evaluate_only",
         ]
         args = parse_args("run_classification", args_list)
@@ -71,7 +69,7 @@ class TestClassificationArgs:
 
     def test_optional_args_defaults(self):
         """Optional args have sensible defaults matching old scripts."""
-        args_list = BASE_POSITIONAL + ["class_file.csv", "tokens/"]
+        args_list = BASE_POSITIONAL + ["class_file.csv"]
         args = parse_args("run_classification", args_list)
         assert args.seed == 0
         assert args.epochs == 50
@@ -79,7 +77,7 @@ class TestClassificationArgs:
 
     def test_freeze_default(self):
         """Default freeze=1 matches old classificationTask.py default."""
-        args_list = BASE_POSITIONAL + ["class_file.csv", "tokens/"]
+        args_list = BASE_POSITIONAL + ["class_file.csv"]
         args = parse_args("run_classification", args_list)
         assert args.freeze == 1
 
@@ -87,20 +85,28 @@ class TestClassificationArgs:
 class TestRegressionArgs:
 
     def test_run_regression_positional(self):
-        """run_regression accepts the same positional args as old regressionTask.py."""
+        """run_regression takes the database in place of old regressionTask.py's data_set + token_path."""
         args_list = BASE_POSITIONAL + [
             "regression_file.csv",
-            "tokens/",
         ]
         args = parse_args("run_regression", args_list)
         assert args.regression_file == "regression_file.csv"
-        assert args.token_path == "tokens/"
+        assert not hasattr(args, "token_path")
+
+    def test_regression_defaults(self):
+        """Original regressionTask.py defaults: 400 epochs, freeze=1, 90/10 split."""
+        args = parse_args("run_regression", BASE_POSITIONAL + ["regression_file.csv"])
+        assert args.epochs == 400
+        assert args.freeze == 1
+        assert args.train_fraction == 0.9
+        assert parse_args("run_regression", BASE_POSITIONAL + ["regression_file.csv", "--epochs", "5"]).epochs == 5
+        # The regression default does not leak into other scripts
+        assert parse_args("run_classification", BASE_POSITIONAL + ["labels.csv"]).epochs == 50
 
     def test_from_scratch_and_evaluate(self):
         """Both flags are available for regression."""
         args_list = BASE_POSITIONAL + [
             "regression_file.csv",
-            "tokens/",
             "--from_scratch",
         ]
         args = parse_args("run_regression", args_list)
@@ -108,7 +114,6 @@ class TestRegressionArgs:
 
         args_list2 = BASE_POSITIONAL + [
             "regression_file.csv",
-            "tokens/",
             "--evaluate_only",
         ]
         args2 = parse_args("run_regression", args_list2)
@@ -135,6 +140,33 @@ class TestMetricLearningArgs:
         assert args.loss_type == "correlation"
         assert args.train_fraction == 0.9
         assert args.epochs == 50
+
+
+class TestFromScratchFreeze:
+    """--from_scratch must not freeze the randomly initialized encoder (run_classification and run_regression)."""
+
+    LABEL_FILES = {"run_classification": "class_file.csv", "run_regression": "regression_file.csv"}
+
+    @pytest.mark.parametrize("script", ["run_classification", "run_regression"])
+    def test_from_scratch_with_default_freeze_raises(self, script):
+        """--freeze defaults to 1, so --from_scratch alone is an error."""
+        args = parse_args(script, BASE_POSITIONAL + [self.LABEL_FILES[script], "--from_scratch"])
+        with pytest.raises(ValueError, match="--freeze 0"):
+            check_from_scratch_freeze(args)
+
+    @pytest.mark.parametrize("script", ["run_classification", "run_regression"])
+    def test_from_scratch_with_explicit_freeze_raises(self, script):
+        args = parse_args(script, BASE_POSITIONAL + [self.LABEL_FILES[script], "--from_scratch", "--freeze", "1"])
+        with pytest.raises(ValueError, match="--freeze 0"):
+            check_from_scratch_freeze(args)
+
+    @pytest.mark.parametrize("script", ["run_classification", "run_regression"])
+    def test_allowed_combinations(self, script):
+        """--from_scratch --freeze 0, pretrained with either freeze, and --evaluate_only do not raise."""
+        label_file = self.LABEL_FILES[script]
+        for extra in (["--from_scratch", "--freeze", "0"], [], ["--freeze", "0"], ["--freeze", "1"],
+                      ["--evaluate_only", "--from_scratch"]):
+            check_from_scratch_freeze(parse_args(script, BASE_POSITIONAL + [label_file] + extra))
 
 
 class TestErrorHandling:

@@ -239,6 +239,30 @@ class BGCClassificationTokenIdDataset(Dataset):
         return {"bert_input": bert_input, "bert_label": bert_label, "classification_label": classification_label}
 
 
+class BGCRegressionTokenIdDataset(BGCClassificationTokenIdDataset):
+    """
+    Token-index version of BGCRegressionDatasets for the database pipeline.
+
+    data: int32 numpy array (n_bgcs, seq_len) from src.data.loading.load_labeled_token_id_matrix.
+    values: (n_bgcs, n_tasks) float targets. Returns the same keys as BGCRegressionDatasets:
+        bert_input        token indices (no masking)
+        bert_label        token indices with CLS/SEP/PAD set to 0 (unused by the regression model)
+        regression_value  float32 targets
+    Tensors stay on the CPU (see BGCClassificationTokenIdDataset).
+    """
+    def __init__(self, data, token_list, values, seq_len=20):
+        super().__init__(data, token_list, values, seq_len=seq_len)
+
+    def get_values(self, index):
+        return self.classifications[index]
+
+    def __getitem__(self, item):
+        bert_input = torch.as_tensor(self.get_sent(item), dtype=torch.long)
+        bert_label = torch.where(torch.isin(bert_input, self.special_ids), torch.zeros_like(bert_input), bert_input)
+        regression_value = torch.as_tensor(self.get_values(item), dtype=torch.float32)
+        return {"bert_input": bert_input, "bert_label": bert_label, "regression_value": regression_value}
+
+
 class BGCRegressionDatasets(Dataset):
     def __init__(self, data, token_list, values, seq_len=20):
         self.seq_len = seq_len

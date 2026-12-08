@@ -295,12 +295,17 @@ SCRIPT_ARGS_MAP = {
         "heads",
         "dropout",
         "batch_size",
-        "data_set",
+        "data_set",             # SQLite database from bgc_reprocessing.py
         "regression_file",
-        "token_path",
         "--seed",
-        "--model_output",
+        "--model_output",       # Used for saving (default "regression")
         "--freeze",
+        "--epochs",             # default 400 (SCRIPT_DEFAULTS), as regressionTask.py
+        "--train_fraction",
+        "--bgc_list",
+        "--token_list_file",
+        "--num_workers",
+        "--log_freq",
         "--evaluate_only",
         "--from_scratch",
     ],
@@ -326,6 +331,27 @@ SCRIPT_ARGS_MAP = {
         "--from_scratch",
     ],
 }
+
+
+# Per-script defaults that differ from ARGUMENT_MAP
+SCRIPT_DEFAULTS = {
+    "run_regression": {"epochs": 400},  # regressionTask.py trained for 400 epochs
+}
+
+
+def check_from_scratch_freeze(args):
+    """
+    Fine-tuning scripts: --from_scratch trains a randomly initialized encoder, which
+    must not be frozen (the original *FromScratch.py scripts used freeze=False).
+    --freeze defaults to 1, so --from_scratch must be given with --freeze 0.
+    Raises ValueError before any data or model is loaded. Not checked with
+    --evaluate_only, which does no training.
+    """
+    if getattr(args, "from_scratch", False) and not getattr(args, "evaluate_only", False) \
+            and getattr(args, "freeze", 0) != 0:
+        raise ValueError(
+            f"--from_scratch with --freeze {args.freeze}: the randomly initialized encoder would be "
+            "frozen and never trained. Run with --from_scratch --freeze 0.")
 
 
 def parse_args(script_name, args_list=None, debug=False) -> argparse.Namespace:
@@ -362,7 +388,10 @@ def parse_args(script_name, args_list=None, debug=False) -> argparse.Namespace:
             if "default" in arg_config:
                 arg_config["required"] = False
             parser.add_argument(arg_name, **arg_config)
-            
+
+    if script_name in SCRIPT_DEFAULTS:
+        parser.set_defaults(**SCRIPT_DEFAULTS[script_name])
+
     if debug:
         parser.print_help()
 

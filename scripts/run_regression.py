@@ -1,88 +1,185 @@
 # -*- coding: utf-8 -*-
 """
-run_regression.py (Refactored)
+run_regression.py
 
-Consolidates regressionTask, regressionTaskFromScratch, and regressionTaskTest.
+Regression fine-tuning of a pretrained BGC-MLM model.
+Reproduces regressionTask.py from the original repo (main branch), updated for:
+  - the SQLite database from bgc_reprocessing.py and its tokenization
+    (BGCs encoded exactly as for pretraining: src.data.loading)
+  - the token list written by run_pretraining.py
+  - PyTorch Lightning (same optimizer, learning-rate schedule and loss)
+--from_scratch (requires --freeze 0) covers regressionTaksFromScratch.py and --evaluate_only covers
+regressionTaskTest.py.
+
+Usage (from the repository root):
+    python scripts/run_regression.py <PRETRAINED_MODEL> <UNKNOWN_THRESHOLD> <MAX_BGC_LENGTH> \
+        <D_MODEL> <N_LAYERS> <HEADS> <DROPOUT> <BATCH_SIZE> <DATABASE_FILE> <REGRESSION_VALUES_FILE> \
+        [--seed 0] [--model_output regression] [--freeze 1] [--epochs 400] [--train_fraction 0.9] \
+        [--bgc_list FILE] [--token_list_file FILE] [--num_workers N] [--log_freq 100] \
+        [--evaluate_only] [--from_scratch --freeze 0]
+
+REGRESSION_VALUES_FILE: CSV, header "bgc_id,<target1>,<target2>,..." then one row of
+numeric values per BGC. bgc_id is matched to database rows by locus/region (see
+src.data.loading.bgc_name_candidates), e.g. MIBiG IDs such as BGC0000002.
+
+Outputs (training):
+    <PRETRAINED_MODEL>_<model_output>                   regression model state_dict (as the original)
+    regression_loss_file.txt                            epoch,train_loss,val_loss (as the original)
+    <target>.png                                        true vs predicted, train blue / val orange (as the original)
+    <PRETRAINED_MODEL>_<model_output>_metrics.csv       per-target MSE/MAE/Pearson (new; the original only printed them)
+    <PRETRAINED_MODEL>_<model_output>_predictions.csv   per-BGC true and predicted values (new)
+Outputs (--evaluate_only, PRETRAINED_MODEL = trained regression model):
+    <DATABASE>_<REGRESSION_VALUES_FILE>_regression.txt  model_name,MAE,MSE,pearsons_r, appended (as regressionTaskTest.py)
+    <target>_<DATABASE>.png                             true vs predicted (as regressionTaskTest.py)
+    <PRETRAINED_MODEL>_<DATABASE>_metrics.csv, <PRETRAINED_MODEL>_<DATABASE>_predictions.csv
 """
-
-import sys, os
-sys.path.append(os.path.join(os.path.dirname(__file__), '..', 'src'))
-import torch
+import os
+import sys
+import csv
 import math
+
 import numpy as np
+import torch
+import pytorch_lightning as pl
 from torch.utils.data import DataLoader, random_split
-from data import datasets
-from models.architecture import MLM, BGC_MLM
-from utils import arg_parse
-from data.loading import (load_token_list, parse_regression_file, 
-                              load_bgc_tokens)
-from utils.metrics import evaluate_regression
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+from scipy.stats import pearsonr
+import matplotlib
+matplotlib.use("Agg")  # no display on Slurm/Colab workers
+import matplotlib.pyplot as plt
 
-def main():
-    args = arg_parse.parse_args("run_regression", sys.argv[1:])
-    
-    # Set seed
-    if args.seed:
-        torch.manual_seed(args.seed)
-        np.random.seed(args.seed)
-        
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from src.utils import arg_parse
+from src.data.loading import parse_regression_file, load_labeled_token_id_matrix
+from src.data.wrappers import BGCRegressionTokenIdDataset
+from src.models.architecture import BGCRegression
+from src.models.wrappers import create_mlm_model
+from src.training.trainer import BGCRegressionLightningModule, LossHistoryCallback, default_num_workers
+
+
+def load_token_list(path):
+    with open(path) as token_list_file:
+        return [line.replace("\n", "") for line in token_list_file]
+
+
+def write_loss_file(train_loss_list, val_loss_list, path="regression_loss_file.txt"):
+    """ Same file name and format as the original. """
+    with open(path, 'w') as loss_outfile:
+        for i in range(0, len(train_loss_list)):
+            loss_outfile.write(str(i) + "," + str(train_loss_list[i]) + "," + str(val_loss_list[i]) + "\n")
+
+
+@torch.no_grad()
+def predict(model, dataset, batch_size, device):
+    """ Predictions and true values, in dataset order (original BGCRegressionTrainier.predict). """
+    model.eval()
+    model.to(device)
+    predictions, values = [], []
+    for batch in DataLoader(dataset, batch_size=batch_size, shuffle=False):
+        predictions.append(model(batch["bert_input"].to(device)).cpu())
+        values.append(batch["regression_value"])
+    return torch.cat(values).numpy(), torch.cat(predictions).numpy()
+
+
+def regression_metrics(regression_types, splits):
+    """
+    Per target and split, prints MSE, MAE and Pearson's correlation as the original.
+    splits: list of (name, true_y, predicted_y) arrays of shape (n_bgcs, n_targets).
+    """
+    rows = []
+    for i, target in enumerate(regression_types):
+        print(target)
+        for split, true_all, predicted_all in splits:
+            true_y, predicted_y = true_all[:, i], predicted_all[:, i]
+            mse = mean_squared_error(true_y, predicted_y)
+            mae = mean_absolute_error(true_y, predicted_y)
+            if len(true_y) > 1 and np.ptp(true_y) > 0 and np.ptp(predicted_y) > 0:
+                corr = pearsonr(true_y, predicted_y)
+                r, p = float(corr.statistic), float(corr.pvalue)
+            else:  # undefined for constant values or a single BGC
+                r, p = float("nan"), float("nan")
+            print(split.capitalize() + " MSE: " + str(mse))
+            print(split.capitalize() + " MAE: " + str(mae))
+            print("Pearson's correlation: r=" + str(r) + ", p=" + str(p))
+            rows.append({"target": target, "split": split, "n": len(true_y),
+                         "mse": mse, "mae": mae, "pearson_r": r, "pearson_p": p})
+    return rows
+
+
+def plot_true_vs_predicted(regression_types, splits, path_fn):
+    """ One scatter plot per target, all splits on the same axes (train blue, val orange, as the original). """
+    colors = {"train": "blue", "val": "orange", "test": "blue"}
+    for i, target in enumerate(regression_types):
+        plt.figure()
+        all_values = [0.0]  # the original always included 0 in the axis range
+        for split, true_all, predicted_all in splits:
+            plt.scatter(true_all[:, i], predicted_all[:, i], c=colors.get(split, "blue"), label=split)
+            all_values += list(true_all[:, i]) + list(predicted_all[:, i])
+        plt.xlim(min(all_values), max(all_values))
+        plt.ylim(min(all_values), max(all_values))
+        plt.xlabel("True value")
+        plt.ylabel("Predicted value")
+        plt.title(target)
+        if len(splits) > 1:
+            plt.legend()
+        plt.savefig(path_fn(target))
+        plt.close()
+
+
+def write_metrics_file(rows, path):
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["target", "split", "n", "mse", "mae", "pearson_r", "pearson_p"])
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"Metrics written to {path}")
+
+
+def write_predictions_file(regression_types, splits, path):
+    """ splits: list of (name, bgc_names, true_y, predicted_y). """
+    with open(path, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["bgc_id", "split"] + [f"true_{t}" for t in regression_types]
+                        + [f"predicted_{t}" for t in regression_types])
+        for split, names, true_y, predicted_y in splits:
+            for name, t, p in zip(names, true_y, predicted_y):
+                writer.writerow([name, split] + list(t) + list(p))
+    print(f"Predictions written to {path}")
+
+
+def append_test_summary(rows, model_name, data_set, regression_file):
+    """ Summary file of regressionTaskTest.py: one line per target, appended across models. """
+    stem = lambda p: os.path.splitext(os.path.basename(p))[0]
+    path = stem(data_set) + "_" + stem(regression_file) + "_regression.txt"
+    new_file = not os.path.isfile(path)
+    with open(path, "a") as outfile:
+        if new_file:
+            outfile.write("model_name,MAE,MSE,pearsons_r\n")
+        for row in rows:
+            outfile.write(os.path.basename(model_name) + "_" + str(row["target"]) + ","
+                          + str(row["mae"]) + "," + str(row["mse"]) + "," + str(row["pearson_r"]) + "\n")
+    print(f"Summary appended to {path}")
+
+
+def main(argv=None):
+    args = arg_parse.parse_args("run_regression", argv)
+    arg_parse.check_from_scratch_freeze(args)
+    torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
+    print("cuda available")
+    print(torch.cuda.is_available())
+    model_output = args.model_output or "regression"
+    db_name = os.path.splitext(os.path.basename(args.data_set))[0]
+    # evaluate only: named after the database too, so the training run's files are not overwritten
+    output_path = args.model_name + ("_" + db_name if args.evaluate_only else "_" + model_output)
 
-    # 1. Load Data
-    print("Loading data...")
-    token_list = load_token_list(args.data_set, args.unknown_threshold)
-    
-    regression_types, bgc_values = parse_regression_file(args.regression_file)
-        
-    # Load BGC tokens
-    # Using keys of bgc_values as known filter
-    bgc_tokens, bgc_names = load_bgc_tokens(
-        args.data_set, 
-        token_list, 
-        args.max_bgc_length,
-        known_bgcs=bgc_values
-    )
-    
-    y_vals = []
-    for name in bgc_names:
-        y_vals.append(bgc_values[name])
-        
-    dataset = BGC_MLM_tools.BGCRegressionDatasets(
-        bgc_tokens, token_list, y_vals, seq_len=args.max_bgc_length
-    )
-    
-    # 2. Setup Splits
-    if args.evaluate_only:
-        test_loader = DataLoader(
-            dataset, batch_size=args.batch_size, shuffle=False, pin_memory=(device.type == "cuda")
-        )
-    else:
-        # Default split 90/10 hardcoded in original script?
-        # Original: math.floor(9*len/10).
-        # We can use args.train_fraction if available, or default to 0.9.
-        # regressionTask argument map doesn't accept train_fraction though!
-        # It accepts 'model_name', 'unknown_threshold'...
-        # Wait, I added run_regression args. I didn't add train_fraction?
-        # Checking arg_parse.py diff... 
-        # I did not add train_fraction to run_regression list in my recent edit.
-        # I should assume 0.9 or add it? 
-        # I'll stick to 0.9 default/hardcoded to match original behavior if arg not present.
-        
-        train_fraction = 0.9
-        val_size = len(bgc_names) - math.floor(train_fraction * len(bgc_names))
-        train_size = len(bgc_names) - val_size
-        train_set, val_set = random_split(
-            dataset, [train_size, val_size]
-        )
-        
-        train_loader = DataLoader(
-            train_set, batch_size=args.batch_size, shuffle=True, pin_memory=(device.type == "cuda")
-        )
+    # ---- token list written by run_pretraining.py (same vocabulary as the pretrained model)
+    token_list_file = args.token_list_file or (
+        "token_list_" + str(args.unknown_threshold) + "_" + str(args.max_bgc_length) + ".txt")
+    token_list = load_token_list(token_list_file)
+    print(f"Loaded {len(token_list)} tokens from {token_list_file}")
 
-    # 3. Model Initialization
-    print("Initializing model...")
-    bgc_mlm_model = BGC_MLM_tools.BGC_MLM(
+    # ---- model (original: build BGC_MLM + MLM, then load the pretrained weights)
+    mlm = create_mlm_model(
         vocab_size=len(token_list),
         seq_len=args.max_bgc_length,
         d_model=args.d_model,
@@ -90,73 +187,116 @@ def main():
         heads=args.heads,
         dropout=args.dropout
     )
-    
-    mlm = BGC_MLM_tools.MLM(bgc_mlm_model, len(token_list))
-    
-    freeze = (args.freeze != 0)
-
-    regression_model = BGC_MLM_tools.BGCRegression(
-        mlm.bgc_mlm,
-        args.d_model,
-        len(y_vals[0]),
-        freeze=freeze
-    )
-    
     if args.evaluate_only:
-        print(f"Loading regression model weights from {args.model_name}")
-        regression_model.load_state_dict(torch.load(args.model_name, map_location=device))
-    elif not args.from_scratch:
-        print(f"Loading pretrained MLM weights from {args.model_name}")
-        mlm.load_state_dict(torch.load(args.model_name, map_location=device))
+        print(f"Evaluate only: regression model weights will be loaded from {args.model_name}")
+    elif args.from_scratch:
+        print("Training from scratch (random initialization, no pretrained weights)")
     else:
-         print("Training from scratch")
+        state_dict = torch.load(args.model_name, weights_only=True, map_location=device)
+        vocab_in_model = state_dict["bgc_mlm.embedding.token.weight"].shape[0]
+        if vocab_in_model != len(token_list):
+            raise ValueError(f"{args.model_name} was trained with {vocab_in_model} tokens but {token_list_file} "
+                             f"has {len(token_list)}. Use the token list written by the same pretraining run.")
+        mlm.load_state_dict(state_dict)
+    mlm.to(device)
 
-    regression_model.to(device)
+    # ---- regression values
+    regression_types, bgc_values = parse_regression_file(args.regression_file)
+    allowed_names = None
+    if args.bgc_list:
+        with open(args.bgc_list) as f:
+            allowed_names = {line.strip() for line in f if line.strip()}
 
-    # 4. Train or Evaluate
-    val_dataset_for_trainer = dataset if args.evaluate_only else val_set
-    train_loader_for_trainer = None if args.evaluate_only else train_loader
-    
-    bert_trainer = BGC_MLM_tools.BGCRegressionTrainier(
-        regression_model, 
-        train_loader_for_trainer, 
-        val_dataset_for_trainer, 
-        device=device
-    )
-    
-    if not args.evaluate_only:
-        print("Starting training...")
-        epochs = 400 # Hardcoded in original script? 
-        # original regressionTask.py: epochs = 400.
-        # I should probably expose it or use args.epochs (default 50 in arg_parse, but regression didn't use it?)
-        # My arg_parse update for run_regression DOES NOT include epochs?
-        # Checking... I didn't add epochs to run_regression args.
-        # I'll stick to 400.
-        
-        for epoch in range(epochs):
-            print(f"Starting epoch: {epoch}")
-            bert_trainer.train(epoch)
-            
-        print("Saving model...")
-        final_save_path = args.model_name + "_" + args.model_output if not args.from_scratch else args.model_output
-        torch.save(regression_model.state_dict(), final_save_path)
-        print(f"Model saved to {final_save_path}")
+    # ---- BGCs from the database that have values
+    padded_bgcs, bgc_names, stats = load_labeled_token_id_matrix(
+        args.data_set, token_list, args.max_bgc_length, bgc_values, allowed_names)
+    print(f"Matched {stats['matched']} BGCs with regression values in the database; {stats['unmatched_labels']} "
+          f"IDs not found; {stats['duplicate_matches']} extra database rows matched an already used ID (ignored)")
+    print(str(len(bgc_names)) + " BGCs under length threshold")
+    if stats["too_long"]:
+        print(f"{stats['too_long']} matched BGCs skipped: more than max_bgc_length - 2 = "
+              f"{args.max_bgc_length - 2} tokens")
+    if not bgc_names:
+        if stats["matched"]:
+            raise ValueError(f"All {stats['matched']} matched BGCs are longer than max_bgc_length - 2 = "
+                             f"{args.max_bgc_length - 2} tokens; a model pretrained with a larger "
+                             "max_bgc_length is needed.")
+        raise ValueError("No BGCs with regression values found in the database "
+                         "(check that the bgc_id values match the database).")
+    y_vals = np.array([bgc_values[name] for name in bgc_names], dtype=np.float32)
+    n_tasks = y_vals.shape[1]
+    if n_tasks != len(regression_types):
+        raise ValueError(f"{args.regression_file}: header has {len(regression_types)} targets "
+                         f"but rows have {n_tasks} values")
 
-    # 5. Evaluate
-    print("Running evaluation...")
-    target_set = dataset if args.evaluate_only else val_set
-    predictions = bert_trainer.predict(target_set, batch_size=args.batch_size)
-    eval_loader = DataLoader(
-        target_set, batch_size=1, shuffle=False, pin_memory=False
+    regression_dataset = BGCRegressionTokenIdDataset(
+        padded_bgcs, token_list, y_vals, seq_len=args.max_bgc_length)
+
+    # regressionTask.py used --freeze (default 1); --from_scratch requires --freeze 0
+    # (check_from_scratch_freeze), as regressionTaksFromScratch.py trained the whole model
+    freeze = args.freeze != 0
+
+    # ---- evaluate only (regressionTaskTest.py): metrics for every BGC with values
+    if args.evaluate_only:
+        regression_model = BGCRegression(mlm.bgc_mlm, args.d_model, n_tasks, freeze=True)
+        regression_model.load_state_dict(torch.load(args.model_name, weights_only=True, map_location=device))
+        true_y, predicted_y = predict(regression_model, regression_dataset, args.batch_size, device)
+        rows = regression_metrics(regression_types, [("test", true_y, predicted_y)])
+        append_test_summary(rows, args.model_name, args.data_set, args.regression_file)
+        plot_true_vs_predicted(regression_types, [("test", true_y, predicted_y)],
+                               lambda t: f"{t}_{db_name}.png")
+        write_metrics_file(rows, output_path + "_metrics.csv")
+        write_predictions_file(regression_types, [("test", bgc_names, true_y, predicted_y)],
+                               output_path + "_predictions.csv")
+        return
+
+    n_train = math.floor(args.train_fraction * len(bgc_names))
+    train_set, val_set = random_split(regression_dataset, [n_train, len(bgc_names) - n_train])
+    print(f"train len {len(train_set)}, val len {len(val_set)}")
+
+    regression_model = BGCRegression(mlm.bgc_mlm, args.d_model, n_tasks, freeze=freeze)
+
+    num_workers = default_num_workers() if args.num_workers is None else args.num_workers
+    train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True,
+                              pin_memory=torch.cuda.is_available(), num_workers=num_workers)
+    # Original validated with a fixed batch size of 64
+    val_loader = DataLoader(val_set, batch_size=64, shuffle=False, num_workers=num_workers)
+
+    pl_module = BGCRegressionLightningModule(regression_model, d_model=args.d_model, warmup_steps=1000)
+    # Original wrote the loss file after epochs 10, 20 and 50, and at the end
+    loss_history = LossHistoryCallback(write_fn=write_loss_file, write_epochs=(10, 20, 50), log_freq=args.log_freq)
+    trainer = pl.Trainer(
+        max_epochs=args.epochs,
+        accelerator="auto",
+        devices=1,
+        enable_checkpointing=True,
+        default_root_dir=os.getcwd(),
+        callbacks=[loss_history],
+        enable_progress_bar=False  # LossHistoryCallback prints every log_freq batches instead
     )
-    
-    evaluate_regression(
-        predictions, 
-        eval_loader, 
-        regression_types, 
-        args.model_name,
-        plot_dir="."
-    )
+    print(f"DataLoader workers: {num_workers}")
+    print("Starting Training with PyTorch Lightning...")
+    trainer.fit(pl_module, train_loader, val_loader)
+    write_loss_file(loss_history.train_loss_list, loss_history.val_loss_list)
+
+    # check metrics
+    val_true, val_predictions = predict(regression_model, val_set, args.batch_size, device)
+    train_true, train_predictions = predict(regression_model, train_set, args.batch_size, device)
+    print(val_predictions.shape)
+    splits = [("train", train_true, train_predictions), ("val", val_true, val_predictions)]
+    rows = regression_metrics(regression_types, splits)
+    plot_true_vs_predicted(regression_types, splits, lambda t: f"{t}.png")
+    write_metrics_file(rows, output_path + "_metrics.csv")
+    write_predictions_file(
+        regression_types,
+        [("train", [bgc_names[i] for i in train_set.indices], train_true, train_predictions),
+         ("val", [bgc_names[i] for i in val_set.indices], val_true, val_predictions)],
+        output_path + "_predictions.csv")
+
+    torch.save(regression_model.state_dict(), output_path)
+    print(f"Model saved to {output_path}")
+
 
 if __name__ == "__main__":
+    # The __main__ guard is required: DataLoader workers re-import this module on Windows
     main()

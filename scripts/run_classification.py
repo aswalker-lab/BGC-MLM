@@ -14,7 +14,7 @@ Usage (from the repository root):
         <D_MODEL> <N_LAYERS> <HEADS> <DROPOUT> <BATCH_SIZE> <DATABASE_FILE> <CLASSIFICATION_LABELS_FILE> \
         [--seed 0] [--model_output classification] [--freeze 1] [--epochs 50] [--use_pos_weights 1] \
         [--write_metrics 1] [--train_fraction 0.9] [--bgc_list FILE] [--token_list_file FILE] \
-        [--num_workers N] [--log_freq 100] [--evaluate_only] [--from_scratch]
+        [--num_workers N] [--log_freq 100] [--evaluate_only] [--from_scratch --freeze 0]
 
 CLASSIFICATION_LABELS_FILE: CSV, header "bgc_id,<class1>,<class2>,..." then one row of
 0/1 labels per BGC. bgc_id is matched to database rows by locus/region (see
@@ -114,6 +114,7 @@ def write_metrics_file(rows, path):
 
 def main(argv=None):
     args = arg_parse.parse_args("run_classification", argv)
+    arg_parse.check_from_scratch_freeze(args)
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("cuda available")
@@ -189,6 +190,8 @@ def main(argv=None):
     classification_dataset = BGCClassificationTokenIdDataset(
         padded_bgcs, token_list, y_vals, seq_len=args.max_bgc_length)
 
+    # --from_scratch requires --freeze 0 (check_from_scratch_freeze), as
+    # classificationTaskFromScratch.py trained the whole model
     freeze = args.freeze != 0
 
     # ---- evaluate only: metrics for every labeled BGC with a trained classifier
