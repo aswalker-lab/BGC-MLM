@@ -310,6 +310,19 @@ def default_num_workers(max_workers=4):
     return max(0, min(max_workers, available_cpu_count()))
 
 
+def single_process_plugins():
+    """
+    Trainer plugins for the single-process (devices=1) runs of these scripts.
+    Inside a Slurm job Lightning otherwise picks its SLURMEnvironment, which assumes
+    Slurm launched one process per task and fails on e.g. `#SBATCH --ntasks=4`
+    ("You set `--ntasks=4` in your SLURM bash script, but this variable is not
+    supported"). LightningEnvironment ignores the Slurm task variables. Request CPUs
+    for DataLoader workers with `#SBATCH --cpus-per-task=N` (see available_cpu_count).
+    """
+    from pytorch_lightning.plugins.environments import LightningEnvironment
+    return [LightningEnvironment()]
+
+
 class LossHistoryCallback(pl.Callback):
     """
     Reproduces the loss bookkeeping of the original MLMTrainer: one entry per
@@ -560,6 +573,7 @@ class BGCTrainer:
             enable_checkpointing=True,
             default_root_dir=os.getcwd(),
             callbacks=[self.loss_history],
+            plugins=single_process_plugins(),  # ignore Slurm --ntasks (single process)
             enable_progress_bar=False  # replaced by LossHistoryCallback's every-log_freq-batches output
         )
 

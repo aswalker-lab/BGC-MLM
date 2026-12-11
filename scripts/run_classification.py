@@ -42,7 +42,7 @@ from src.data.loading import parse_classification_file, load_labeled_token_id_ma
 from src.data.wrappers import BGCClassificationTokenIdDataset
 from src.models.architecture import BGCMultiLabelClassifier
 from src.models.wrappers import create_mlm_model
-from src.training.trainer import BGCMultiLabelLightningModule, LossHistoryCallback, default_num_workers
+from src.training.trainer import BGCMultiLabelLightningModule, LossHistoryCallback, default_num_workers, single_process_plugins
 
 
 def load_token_list(path):
@@ -225,6 +225,7 @@ def main(argv=None):
         enable_checkpointing=True,
         default_root_dir=os.getcwd(),
         callbacks=[loss_history],
+        plugins=single_process_plugins(),  # ignore Slurm --ntasks (single process)
         enable_progress_bar=False  # LossHistoryCallback prints every log_freq batches instead
     )
     print(f"DataLoader workers: {num_workers}")
