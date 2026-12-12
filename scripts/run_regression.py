@@ -16,7 +16,7 @@ Usage (from the repository root):
         <D_MODEL> <N_LAYERS> <HEADS> <DROPOUT> <BATCH_SIZE> <DATABASE_FILE> <REGRESSION_VALUES_FILE> \
         [--seed 0] [--model_output regression] [--freeze 1] [--epochs 400] [--train_fraction 0.9] \
         [--bgc_list FILE] [--token_list_file FILE] [--num_workers N] [--log_freq 100] \
-        [--evaluate_only] [--from_scratch --freeze 0]
+        [--evaluate_only [--eval_minimal_output 1]] [--from_scratch --freeze 0]
 
 REGRESSION_VALUES_FILE: CSV, header "bgc_id,<target1>,<target2>,..." then one row of
 numeric values per BGC. bgc_id is matched to database rows by locus/region (see
@@ -32,6 +32,8 @@ Outputs (--evaluate_only, PRETRAINED_MODEL = trained regression model):
     <DATABASE>_<REGRESSION_VALUES_FILE>_regression.txt  model_name,MAE,MSE,pearsons_r, appended (as regressionTaskTest.py)
     <target>_<DATABASE>.png                             true vs predicted (as regressionTaskTest.py)
     <PRETRAINED_MODEL>_<DATABASE>_metrics.csv, <PRETRAINED_MODEL>_<DATABASE>_predictions.csv
+    With --eval_minimal_output 1 (the default) only the summary _regression.txt is appended to;
+    pass --eval_minimal_output 0 to also write the plots, metrics CSV and predictions CSV.
 """
 import os
 import sys
@@ -202,6 +204,12 @@ def main(argv=None):
 
     # ---- regression values
     regression_types, bgc_values = parse_regression_file(args.regression_file)
+    if not regression_types or not any(bgc_values.values()):
+        # Otherwise the output layer has 0 units and MSELoss of an empty tensor is NaN
+        raise ValueError(f"{args.regression_file}: no regression target columns found. Expected a "
+                         "comma-separated file with header 'bgc_id,<target1>,...' (tab- or "
+                         "semicolon-separated files are not supported).")
+    print(f"{len(regression_types)} regression targets, values for {len(bgc_values)} BGC IDs")
     allowed_names = None
     if args.bgc_list:
         with open(args.bgc_list) as f:
@@ -243,6 +251,8 @@ def main(argv=None):
         true_y, predicted_y = predict(regression_model, regression_dataset, args.batch_size, device)
         rows = regression_metrics(regression_types, [("test", true_y, predicted_y)])
         append_test_summary(rows, args.model_name, args.data_set, args.regression_file)
+        if args.eval_minimal_output:
+            return
         plot_true_vs_predicted(regression_types, [("test", true_y, predicted_y)],
                                lambda t: f"{t}_{db_name}.png")
         write_metrics_file(rows, output_path + "_metrics.csv")

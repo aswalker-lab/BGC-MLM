@@ -56,7 +56,7 @@ python scripts/run_regression.py <PRETRAINED_MODEL> <UNKNOWN_THRESHOLD> <MAX_BGC
 - `<REGRESSION_VALUES_FILE>`: CSV with header `bgc_id,<target1>,<target2>,...` and numeric values. `bgc_id` is matched to the database as for classification.
 - Options: `--freeze 0` (fine-tune the encoder too; default frozen), `--epochs` (default 400, as the original), `--train_fraction` (0.9), `--model_output` (default `regression`), `--bgc_list FILE`, `--from_scratch --freeze 0` (random initialization, as `regressionTaksFromScratch.py`; `--from_scratch` without `--freeze 0` stops with an error), `--evaluate_only` (`<PRETRAINED_MODEL>` is then a trained regression model).
 - Outputs (training): model weights `<PRETRAINED_MODEL>_<model_output>`, `regression_loss_file.txt`, a true-vs-predicted plot per target `<target>.png` (train blue, validation orange), per-target train/val MSE, MAE and Pearson's r in `<PRETRAINED_MODEL>_<model_output>_metrics.csv`, and per-BGC values in `..._predictions.csv`.
-- Outputs (`--evaluate_only`): a summary line per target appended to `<DATABASE>_<REGRESSION_VALUES_FILE>_regression.txt` (`model_name,MAE,MSE,pearsons_r`), plots `<target>_<DATABASE>.png`, and `<MODEL>_<DATABASE>_metrics.csv` / `_predictions.csv`.
+- Outputs (`--evaluate_only`): a summary line per target appended to `<DATABASE>_<REGRESSION_VALUES_FILE>_regression.txt` (`model_name,MAE,MSE,pearsons_r`). By default (`--eval_minimal_output 1`) nothing else is written; with `--eval_minimal_output 0` also plots `<target>_<DATABASE>.png` and `<MODEL>_<DATABASE>_metrics.csv` / `_predictions.csv`.
 
 ### Testing
 Run tests using pytest:
