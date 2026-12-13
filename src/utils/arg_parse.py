@@ -62,7 +62,7 @@ ARGUMENT_MAP = {
     "use_pos_weights":      {"type": int, "default": 1, "help": "If 0, set all positive-class weights to 1 (original default: 1 = use weights)"},
     "write_metrics":        {"type": int, "default": 1, "help": "If 0, do not compute metrics after training"},
     "bgc_list":             {"type": str, "default": None, "help": "Optional file with one BGC ID per line; only these BGCs are used"},
-    "eval_minimal_output":  {"type": int, "default": 1, "help": "With --evaluate_only: if 1 (default), only append to the summary metrics file (no plots, metrics or prediction CSVs); 0 writes them all"},
+    "eval_minimal_output":  {"type": int, "default": 1, "help": "With --evaluate_only: if 1 (default), only append to the summary metrics file(s) (no plots, per-run metrics or prediction CSVs); 0 writes them all"},
     
 }
 
@@ -285,6 +285,7 @@ SCRIPT_ARGS_MAP = {
         "--num_workers",
         "--log_freq",
         "--evaluate_only",
+        "--eval_minimal_output",
         "--from_scratch",
     ],
     "run_regression": [

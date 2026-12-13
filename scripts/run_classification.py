@@ -14,7 +14,8 @@ Usage (from the repository root):
         <D_MODEL> <N_LAYERS> <HEADS> <DROPOUT> <BATCH_SIZE> <DATABASE_FILE> <CLASSIFICATION_LABELS_FILE> \
         [--seed 0] [--model_output classification] [--freeze 1] [--epochs 50] [--use_pos_weights 1] \
         [--write_metrics 1] [--train_fraction 0.9] [--bgc_list FILE] [--token_list_file FILE] \
-        [--num_workers N] [--log_freq 100] [--evaluate_only] [--from_scratch --freeze 0]
+        [--num_workers N] [--log_freq 100] [--evaluate_only [--eval_minimal_output 1]] \
+        [--from_scratch --freeze 0]
 
 CLASSIFICATION_LABELS_FILE: CSV, header "bgc_id,<class1>,<class2>,..." then one row of
 0/1 labels per BGC. bgc_id is matched to database rows by locus/region (see
@@ -24,6 +25,11 @@ Outputs:
     <PRETRAINED_MODEL>_<model_output>                 classifier state_dict (as the original)
     classification_loss_file.txt                      epoch,train_loss,val_loss (as the original)
     <PRETRAINED_MODEL>_<model_output>_metrics.csv     per-class metrics (new; the original only printed them)
+Outputs (--evaluate_only, PRETRAINED_MODEL = trained classifier), created if missing, otherwise appended to:
+    <DATABASE>_<LABELS_FILE>_classification.txt          one line per class (as classificationTaskTest.py):
+                                                         model_name,accuracy,balanced_accuracy,precision,recall,ROC_AUC,PRC_AUC
+    <DATABASE>_<LABELS_FILE>_classification_overall.txt  one line per run (as classificationTaskTestOverallMetrics.py)
+    With --eval_minimal_output 0 also <PRETRAINED_MODEL>_<DATABASE>_metrics.csv (default 1: not written).
 """
 import os
 import sys
@@ -34,7 +40,10 @@ import numpy as np
 import torch
 import pytorch_lightning as pl
 from torch.utils.data import DataLoader, random_split
-from sklearn.metrics import accuracy_score, balanced_accuracy_score, precision_score, recall_score, roc_auc_score
+from sklearn.metrics import (
+    accuracy_score, balanced_accuracy_score, precision_score, recall_score, roc_auc_score,
+    average_precision_score, f1_score, jaccard_score, hamming_loss
+)
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from src.utils import arg_parse
@@ -93,6 +102,7 @@ def classification_metrics(classification_types, splits):
                 "precision": precision_score(true_y, predicted_y_class),
                 "recall": recall_score(true_y, predicted_y_class),
                 "roc_auc": roc_auc_score(true_y, predicted_y),
+                "prc_auc": average_precision_score(true_y, predicted_y),
             }
             print(split + " accuracy: " + str(row["accuracy"]))
             print(split + " balanced accuracy: " + str(row["balanced_accuracy"]))
@@ -106,10 +116,87 @@ def classification_metrics(classification_types, splits):
 def write_metrics_file(rows, path):
     with open(path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=["class", "split", "n", "n_positive", "accuracy",
-                                               "balanced_accuracy", "precision", "recall", "roc_auc"])
+                                               "balanced_accuracy", "precision", "recall", "roc_auc", "prc_auc"])
         writer.writeheader()
         writer.writerows(rows)
     print(f"Metrics written to {path}")
+
+
+def _summary_prefix(data_set, classification_file):
+    stem = lambda p: os.path.splitext(os.path.basename(p))[0]
+    return stem(data_set) + "_" + stem(classification_file)
+
+
+def _append_line(path, header, line):
+    """ Creates path with header if missing, then appends line. """
+    new_file = not os.path.isfile(path)
+    with open(path, "a") as outfile:
+        if new_file:
+            outfile.write(header + "\n")
+        outfile.write(line + "\n")
+
+
+def append_class_summary(rows, model_name, data_set, classification_file):
+    """ Summary file of classificationTaskTest.py: one line per class, appended across runs. """
+    path = _summary_prefix(data_set, classification_file) + "_classification.txt"
+    for row in rows:
+        _append_line(path, "model_name,accuracy,balanced_accuracy,precision,recall,ROC_AUC,PRC_AUC",
+                     ",".join([os.path.basename(model_name) + "_" + str(row["class"])]
+                              + [str(row[k]) for k in ("accuracy", "balanced_accuracy", "precision",
+                                                       "recall", "roc_auc", "prc_auc")]))
+    print(f"Per-class summary appended to {path}")
+
+
+OVERALL_COLUMNS = ["f1_micro", "prec_micro", "recall_micro", "f1_macro", "prec_macro", "recall_macro",
+                   "f1_samples", "prec_samples", "recall_samples", "jaccard_micro", "jaccard_macro",
+                   "jaccard_sample", "hloss", "ap_micro", "ap_macro", "auroc_micro", "auroc_macro"]
+
+
+def overall_metrics(true_y, predicted_y):
+    """
+    Multilabel metrics over all classes, as classificationTaskTestOverallMetrics.py.
+    true_y: 0/1 array (n_bgcs, n_classes); predicted_y: probabilities, same shape.
+    """
+    true_y = np.asarray(true_y).astype(int)
+    predicted_y_class = predicted_y > 0.5
+    m = {
+        "f1_micro": f1_score(true_y, predicted_y_class, average="micro"),
+        "prec_micro": precision_score(true_y, predicted_y_class, average="micro"),
+        "recall_micro": recall_score(true_y, predicted_y_class, average="micro"),
+        "f1_macro": f1_score(true_y, predicted_y_class, average="macro"),
+        "prec_macro": precision_score(true_y, predicted_y_class, average="macro"),
+        "recall_macro": recall_score(true_y, predicted_y_class, average="macro"),
+        "f1_samples": f1_score(true_y, predicted_y_class, average="samples"),
+        "prec_samples": precision_score(true_y, predicted_y_class, average="samples", zero_division=0),
+        "recall_samples": recall_score(true_y, predicted_y_class, average="samples", zero_division=0),
+        "jaccard_micro": jaccard_score(true_y, predicted_y_class, average="micro"),
+        "jaccard_macro": jaccard_score(true_y, predicted_y_class, average="macro"),
+        "jaccard_sample": jaccard_score(true_y, predicted_y_class, average="samples"),
+        "hloss": hamming_loss(true_y, predicted_y_class),
+        # From the probabilities (the original used the 0/1 predictions, so these values
+        # differ from classificationTaskTestOverallMetrics.py results)
+        "ap_micro": average_precision_score(true_y, predicted_y, average="micro"),
+        "ap_macro": average_precision_score(true_y, predicted_y, average="macro"),
+    }
+    # AUROC only over classes with both positive and negative BGCs, as the original
+    valid = [j for j in range(true_y.shape[1]) if np.any(true_y[:, j] == 1) and np.any(true_y[:, j] == 0)]
+    if valid:
+        m["auroc_micro"] = roc_auc_score(true_y[:, valid], predicted_y[:, valid], average="micro")
+        m["auroc_macro"] = roc_auc_score(true_y[:, valid], predicted_y[:, valid], average="macro")
+    else:  # the original raised ValueError here
+        print("WARNING: no class has both positive and negative BGCs; AUROC set to nan")
+        m["auroc_micro"] = m["auroc_macro"] = float("nan")
+    for k in OVERALL_COLUMNS:
+        print(k + ": " + str(m[k]))
+    return m
+
+
+def append_overall_summary(metrics, model_name, data_set, classification_file):
+    """ Summary file of classificationTaskTestOverallMetrics.py: one line per run, appended across runs. """
+    path = _summary_prefix(data_set, classification_file) + "_classification_overall.txt"
+    _append_line(path, "model_name," + ",".join(OVERALL_COLUMNS),
+                 ",".join([os.path.basename(model_name)] + [str(metrics[k]) for k in OVERALL_COLUMNS]))
+    print(f"Overall summary appended to {path}")
 
 
 def main(argv=None):
@@ -120,7 +207,9 @@ def main(argv=None):
     print("cuda available")
     print(torch.cuda.is_available())
     model_output = args.model_output or "classification"
-    output_path = args.model_name + "_" + model_output
+    db_name = os.path.splitext(os.path.basename(args.data_set))[0]
+    # evaluate only: named after the database too, so evaluations on different test sets do not overwrite
+    output_path = args.model_name + ("_" + db_name if args.evaluate_only else "_" + model_output)
 
     # ---- token list written by run_pretraining.py (same vocabulary as the pretrained model)
     token_list_file = args.token_list_file or (
@@ -200,7 +289,11 @@ def main(argv=None):
         classifier_model.load_state_dict(torch.load(args.model_name, weights_only=True, map_location=device))
         true_y, predicted_y = predict(classifier_model, classification_dataset, args.batch_size, device)
         rows = classification_metrics(classification_types, [("test", true_y, predicted_y)])
-        write_metrics_file(rows, output_path + "_metrics.csv")
+        append_class_summary(rows, args.model_name, args.data_set, args.classification_file)
+        append_overall_summary(overall_metrics(true_y, predicted_y), args.model_name,
+                               args.data_set, args.classification_file)
+        if not args.eval_minimal_output:
+            write_metrics_file(rows, output_path + "_metrics.csv")
         return
 
     n_train = math.floor(args.train_fraction * len(bgc_names))
