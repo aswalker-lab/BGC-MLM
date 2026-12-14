@@ -101,14 +101,18 @@ def classification_metrics(classification_types, splits):
                 "balanced_accuracy": balanced_accuracy_score(true_y, predicted_y_class),
                 "precision": precision_score(true_y, predicted_y_class),
                 "recall": recall_score(true_y, predicted_y_class),
-                "roc_auc": roc_auc_score(true_y, predicted_y),
+                # None (left empty in output files) when the split has only positives
+                "roc_auc": roc_auc_score(true_y, predicted_y) if 0 < sum(true_y) < len(true_y) else None,
                 "prc_auc": average_precision_score(true_y, predicted_y),
             }
             print(split + " accuracy: " + str(row["accuracy"]))
             print(split + " balanced accuracy: " + str(row["balanced_accuracy"]))
             print(split + " precision: " + str(row["precision"]))
             print(split + " recall: " + str(row["recall"]))
-            print(split + " ROC AUC: " + str(row["roc_auc"]))
+            if row["roc_auc"] is None:
+                print(split + " ROC AUC: not defined (only one class present in y_true); left empty")
+            else:
+                print(split + " ROC AUC: " + str(row["roc_auc"]))
             rows.append(row)
     return rows
 
@@ -127,6 +131,11 @@ def _summary_prefix(data_set, classification_file):
     return stem(data_set) + "_" + stem(classification_file)
 
 
+def _fmt(value):
+    """ Metric value for a summary line; None (metric not defined) is left empty. """
+    return "" if value is None else str(value)
+
+
 def _append_line(path, header, line):
     """ Creates path with header if missing, then appends line. """
     new_file = not os.path.isfile(path)
@@ -142,7 +151,7 @@ def append_class_summary(rows, model_name, data_set, classification_file):
     for row in rows:
         _append_line(path, "model_name,accuracy,balanced_accuracy,precision,recall,ROC_AUC,PRC_AUC",
                      ",".join([os.path.basename(model_name) + "_" + str(row["class"])]
-                              + [str(row[k]) for k in ("accuracy", "balanced_accuracy", "precision",
+                              + [_fmt(row[k]) for k in ("accuracy", "balanced_accuracy", "precision",
                                                        "recall", "roc_auc", "prc_auc")]))
     print(f"Per-class summary appended to {path}")
 
@@ -184,10 +193,10 @@ def overall_metrics(true_y, predicted_y):
         m["auroc_micro"] = roc_auc_score(true_y[:, valid], predicted_y[:, valid], average="micro")
         m["auroc_macro"] = roc_auc_score(true_y[:, valid], predicted_y[:, valid], average="macro")
     else:  # the original raised ValueError here
-        print("WARNING: no class has both positive and negative BGCs; AUROC set to nan")
-        m["auroc_micro"] = m["auroc_macro"] = float("nan")
+        print("WARNING: no class has both positive and negative BGCs; AUROC not defined, left empty")
+        m["auroc_micro"] = m["auroc_macro"] = None
     for k in OVERALL_COLUMNS:
-        print(k + ": " + str(m[k]))
+        print(k + ": " + _fmt(m[k]))
     return m
 
 
@@ -195,7 +204,7 @@ def append_overall_summary(metrics, model_name, data_set, classification_file):
     """ Summary file of classificationTaskTestOverallMetrics.py: one line per run, appended across runs. """
     path = _summary_prefix(data_set, classification_file) + "_classification_overall.txt"
     _append_line(path, "model_name," + ",".join(OVERALL_COLUMNS),
-                 ",".join([os.path.basename(model_name)] + [str(metrics[k]) for k in OVERALL_COLUMNS]))
+                 ",".join([os.path.basename(model_name)] + [_fmt(metrics[k]) for k in OVERALL_COLUMNS]))
     print(f"Overall summary appended to {path}")
 
 
