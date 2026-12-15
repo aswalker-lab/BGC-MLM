@@ -62,6 +62,12 @@ ARGUMENT_MAP = {
     "use_pos_weights":      {"type": int, "default": 1, "help": "If 0, set all positive-class weights to 1 (original default: 1 = use weights)"},
     "write_metrics":        {"type": int, "default": 1, "help": "If 0, do not compute metrics after training"},
     "bgc_list":             {"type": str, "default": None, "help": "Optional file with one BGC ID per line; only these BGCs are used"},
+    "lr":                   {"type": float, "default": None,
+                             "help": "Peak learning rate, reached at the end of warmup (then cosine decay to 0). "
+                                     "Default: 5e-4 for pretraining; for fine-tuning 1e-3 with --freeze 1 "
+                                     "(head only), 5e-5 with --freeze 0, 1e-4 with --from_scratch"},
+    "warmup_fraction":      {"type": float, "default": 0.06,
+                             "help": "Fraction of all training steps used for linear learning-rate warmup (default 0.06)"},
     "eval_minimal_output":  {"type": int, "default": 1, "help": "With --evaluate_only: if 1 (default), only append to the summary metrics file(s) (no plots, per-run metrics or prediction CSVs); 0 writes them all"},
     
 }
@@ -261,6 +267,8 @@ SCRIPT_ARGS_MAP = {
         "--num_workers",
         "--epochs",
         "--train_fraction",
+        "--lr",
+        "--warmup_fraction",
     ],
     "run_classification": [
         "model_name",
@@ -287,6 +295,8 @@ SCRIPT_ARGS_MAP = {
         "--evaluate_only",
         "--eval_minimal_output",
         "--from_scratch",
+        "--lr",
+        "--warmup_fraction",
     ],
     "run_regression": [
         "model_name",
@@ -311,6 +321,8 @@ SCRIPT_ARGS_MAP = {
         "--evaluate_only",
         "--eval_minimal_output",
         "--from_scratch",
+        "--lr",
+        "--warmup_fraction",
     ],
     "run_metric_learning": [
         "model_name",
@@ -336,10 +348,33 @@ SCRIPT_ARGS_MAP = {
 }
 
 
+# Default peak learning rates (--lr not given). See finetune_lr.
+PRETRAINING_LR = 5e-4         # about the original schedule's peak for d_model 256
+FINETUNE_FROZEN_LR = 1e-3     # --freeze 1: only the small head is trained
+FINETUNE_FULL_LR = 5e-5       # --freeze 0: the pretrained encoder is updated too
+FROM_SCRATCH_LR = 1e-4        # --from_scratch: random encoder, small labeled dataset
+DEFAULT_WARMUP_FRACTION = ARGUMENT_MAP["warmup_fraction"]["default"]
+
 # Per-script defaults that differ from ARGUMENT_MAP
 SCRIPT_DEFAULTS = {
     "run_regression": {"epochs": 400},  # regressionTask.py trained for 400 epochs
+    "run_pretraining": {"lr": PRETRAINING_LR},
 }
+
+
+def finetune_lr(args):
+    """
+    Peak learning rate for run_regression.py / run_classification.py: --lr if given,
+    otherwise a default for how the model is trained:
+        --freeze 1 (default)   FINETUNE_FROZEN_LR  only the head trains; a higher rate is safe
+        --freeze 0             FINETUNE_FULL_LR    low, so the pretrained encoder is not overwritten
+        --from_scratch         FROM_SCRATCH_LR     whole model from random weights
+    """
+    if args.lr is not None:
+        return args.lr
+    if getattr(args, "from_scratch", False):
+        return FROM_SCRATCH_LR
+    return FINETUNE_FROZEN_LR if getattr(args, "freeze", 1) != 0 else FINETUNE_FULL_LR
 
 
 def check_from_scratch_freeze(args):
@@ -398,9 +433,13 @@ def parse_args(script_name, args_list=None, debug=False) -> argparse.Namespace:
     if debug:
         parser.print_help()
 
-    if args_list is not None:
-        return parser.parse_args(args_list)
-    return parser.parse_args()
+    args = parser.parse_args(args_list) if args_list is not None else parser.parse_args()
+    # Checked here so a bad value stops the script before any data is loaded
+    if getattr(args, "lr", None) is not None and args.lr <= 0:
+        parser.error(f"--lr must be > 0, got {args.lr}")
+    if hasattr(args, "warmup_fraction") and not 0 <= args.warmup_fraction < 1:
+        parser.error(f"--warmup_fraction must be >= 0 and < 1, got {args.warmup_fraction}")
+    return args
 
 
 if __name__ == "__main__":

@@ -15,40 +15,57 @@ from torch.optim import Adam, AdamW
 import tqdm
 from torch.utils.data import Dataset, DataLoader
 
-class PositionalEmbedding(torch.nn.Module):
-    def __init__(self, d_model, max_len=128):
+class RotaryEmbedding(torch.nn.Module):
+    """
+    Rotary position embedding (RoPE; Su et al. 2021, "RoFormer"), as used by LLaMA,
+    ModernBERT and ESM-2. Replaces the sinusoidal positional encoding that was added to
+    the token embeddings.
+
+    Each attention head's query and key vectors are rotated by angles proportional to
+    their position, pairing dimension j with dimension j + dim/2 (the "rotate half"
+    layout of GPT-NeoX/LLaMA). The dot product of a rotated query at position m and a
+    rotated key at position n then depends only on the offset m - n, so attention sees
+    relative positions. Values are not rotated. No learned parameters; inv_freq is a
+    non-persistent buffer, so it is not saved in the state_dict and moves with .to().
+    """
+    def __init__(self, dim, base=10000):
         super().__init__()
+        if dim % 2 != 0:
+            raise ValueError(f"RoPE needs an even attention head size; got d_model/heads = {dim}. "
+                             "Choose D_MODEL and HEADS so that D_MODEL/HEADS is even.")
+        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
 
-        # Compute the positional encodings once in log space.
-        pe = torch.zeros(max_len, d_model).float()
-        pe.requires_grad = False
+    def forward(self, seq_len, device):
+        """ cos, sin of shape (seq_len, dim) for positions 0 .. seq_len - 1 """
+        positions = torch.arange(seq_len, device=device, dtype=torch.float32)
+        freqs = torch.outer(positions, self.inv_freq.to(device))  # (seq_len, dim/2)
+        angles = torch.cat((freqs, freqs), dim=-1)                 # (seq_len, dim)
+        return angles.cos(), angles.sin()
 
-        for pos in range(max_len):
-            # for each dimension of the each position
-            for i in range(0, d_model, 2):
-                pe[pos, i] = math.sin(pos / (10000 ** ((2 * i) / d_model)))
-                pe[pos, i + 1] = math.cos(pos / (10000 ** ((2 * (i + 1)) / d_model)))
 
-        # include the batch size
-        self.pe = pe.unsqueeze(0)
-        # self.register_buffer('pe', pe)
+def rotate_half(x):
+    x1, x2 = x.chunk(2, dim=-1)
+    return torch.cat((-x2, x1), dim=-1)
 
-    def forward(self, x):
-        return self.pe
+
+def apply_rotary(x, cos, sin):
+    """ x: (batch, heads, seq_len, d_k); cos, sin: (seq_len, d_k) """
+    return x * cos.to(x.dtype) + rotate_half(x) * sin.to(x.dtype)
 
 
 class MLMEmbedding(torch.nn.Module):
     """
-    MLM Embedding which is consisted with under features
-        1. TokenEmbedding : normal embedding matrix
-        2. PositionalEmbedding : adding positional information using sin, cos
-        sum of all these features are output of MLMEmbedding
+    Token embedding followed by dropout. Position information is not added here: it
+    comes from the rotary position embedding (RoPE) applied to queries and keys in
+    every MultiHeadedAttention layer.
     """
 
     def __init__(self, vocab_size, embed_size, seq_len=64, dropout=0.1):
         """
         :param vocab_size: total vocab size
         :param embed_size: embedding size of token embedding
+        :param seq_len: unused (kept for compatibility; RoPE needs no maximum length)
         :param dropout: dropout rate
         """
         super().__init__()
@@ -56,13 +73,10 @@ class MLMEmbedding(torch.nn.Module):
         # (m, seq_len) --> (m, seq_len, embed_size)
         # padding_idx is not updated during training, remains as fixed pad (0)
         self.token = torch.nn.Embedding(vocab_size, embed_size, padding_idx=0)
-        self.position = PositionalEmbedding(d_model=embed_size, max_len=seq_len)
         self.dropout = torch.nn.Dropout(p=dropout)
 
     def forward(self, sequence):
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        x = self.token(sequence).to(device) + self.position(sequence).to(device)
-        return self.dropout(x)
+        return self.dropout(self.token(sequence))
 
 
 class MultiHeadedAttention(torch.nn.Module):
@@ -79,6 +93,8 @@ class MultiHeadedAttention(torch.nn.Module):
         self.key = torch.nn.Linear(d_model, d_model)
         self.value = torch.nn.Linear(d_model, d_model)
         self.output_linear = torch.nn.Linear(d_model, d_model)
+        # Rotary position embedding of each head's queries and keys
+        self.rotary = RotaryEmbedding(self.d_k)
 
     def forward(self, query, key, value, mask):
         """
@@ -94,6 +110,12 @@ class MultiHeadedAttention(torch.nn.Module):
         query = query.view(query.shape[0], -1, self.heads, self.d_k).permute(0, 2, 1, 3)
         key = key.view(key.shape[0], -1, self.heads, self.d_k).permute(0, 2, 1, 3)
         value = value.view(value.shape[0], -1, self.heads, self.d_k).permute(0, 2, 1, 3)
+
+        # Rotary position embedding: rotate queries and keys by their positions, so the
+        # attention scores depend on the relative offset between positions
+        cos, sin = self.rotary(query.size(2), query.device)
+        query = apply_rotary(query, cos, sin)
+        key = apply_rotary(key, cos, sin)
 
         # (batch_size, h, max_len, d_k) matmul (batch_size, h, d_k, max_len) --> (batch_size, h, max_len, max_len)
         scores = torch.matmul(query, key.permute(0, 1, 3, 2)) / math.sqrt(
@@ -144,9 +166,14 @@ class FeedForward(torch.nn.Module):
 class EncoderLayer(torch.nn.Module):
     def __init__(self, d_model=768, heads=12, feed_forward_hidden=768 * 4, dropout=0.1):
         super(EncoderLayer, self).__init__()
-        self.layernorm = torch.nn.LayerNorm(d_model)
-        self.self_multihead = MultiHeadedAttention(heads, d_model)
-        self.feed_forward = FeedForward(d_model, middle_dim=feed_forward_hidden)
+        # One LayerNorm per sublayer (the original shared a single LayerNorm, and so its
+        # scale and shift, between the attention and feed-forward sublayers)
+        self.attention_layernorm = torch.nn.LayerNorm(d_model)
+        self.feed_forward_layernorm = torch.nn.LayerNorm(d_model)
+        # dropout is passed on to the attention and feed-forward sublayers (the original
+        # always used their default of 0.1)
+        self.self_multihead = MultiHeadedAttention(heads, d_model, dropout=dropout)
+        self.feed_forward = FeedForward(d_model, middle_dim=feed_forward_hidden, dropout=dropout)
         self.dropout = torch.nn.Dropout(dropout)
 
     def forward(self, embeddings, mask):
@@ -157,10 +184,10 @@ class EncoderLayer(torch.nn.Module):
             self.self_multihead(embeddings, embeddings, embeddings, mask)
         )
         # residual layer
-        interacted = self.layernorm(interacted + embeddings)
+        interacted = self.attention_layernorm(interacted + embeddings)
         # bottleneck
         feed_forward_out = self.dropout(self.feed_forward(interacted))
-        encoded = self.layernorm(feed_forward_out + interacted)
+        encoded = self.feed_forward_layernorm(feed_forward_out + interacted)
         return encoded
 
 
@@ -189,8 +216,9 @@ class BGC_MLM(torch.nn.Module):
         self.feed_forward_hidden = d_model * 4
 
         # embedding for BERT, sum of positional, segment, token embeddings
+        # dropout is passed on (the original always used MLMEmbedding's default of 0.1)
         self.embedding = MLMEmbedding(
-            vocab_size=vocab_size, seq_len=seq_len, embed_size=d_model
+            vocab_size=vocab_size, seq_len=seq_len, embed_size=d_model, dropout=dropout
         )
 
         # multi-layers transformer blocks, deep network
@@ -258,6 +286,31 @@ class MLM(torch.nn.Module):
         return self.mask_lm(x)
 
 
+def check_layernorm_keys(state_dict, path):
+    """
+    Raises a clear error for weights saved by the model with one shared LayerNorm per
+    encoder layer (Version 2 and earlier: keys encoder_blocks.N.layernorm.*), which do
+    not load into the current EncoderLayer (attention_layernorm / feed_forward_layernorm).
+    """
+    if any(".layernorm." in k for k in state_dict):
+        raise ValueError(
+            f"{path} was saved by the older model whose encoder layers share one LayerNorm "
+            "between the attention and feed-forward sublayers (keys encoder_blocks.N.layernorm.*). "
+            "The encoder layers now have a separate LayerNorm for each sublayer, so these weights "
+            "do not load. Pretrain (and fine-tune) a new model with the current code.")
+
+
+def masked_mean(hidden, tokens):
+    """
+    Mean of the encoder output over the non-PAD positions (CLS, tokens, SEP).
+    hidden: (batch, seq_len, d_model); tokens: (batch, seq_len) token indices, PAD = 0.
+    PAD positions are left out so the result does not depend on how far a BGC is padded
+    (with batch padding that depends on the other BGCs in the batch).
+    """
+    mask = (tokens > 0).unsqueeze(-1).to(hidden.dtype)
+    return (hidden * mask).sum(1) / mask.sum(1).clamp(min=1)
+
+
 class BGCMultiLabelClassifier(torch.nn.Module):
     def __init__(self, bgc_mlm, d_model, n_tasks, freeze=False):
         super(BGCMultiLabelClassifier, self).__init__()
@@ -272,14 +325,23 @@ class BGCMultiLabelClassifier(torch.nn.Module):
         self.d_model = d_model
 
     def forward(self, x):
-        x = self.bgc_mlm(x)
-        x = torch.mean(x, 1)
+        x = masked_mean(self.bgc_mlm(x), x)
         x = self.dense_layers(x)
         x = self.output(x)
         return x
 
 
 class BGCRegression(torch.nn.Module):
+    """
+    Regression head on the BGC-MLM encoder. The model predicts standardized targets,
+    z = (y - target_mean) / target_std; forward() returns z (the training loss is computed
+    on z) and unscale() converts predictions back to the original units.
+
+    target_mean and target_std (one value per target) are buffers: saved in the
+    state_dict with the weights, so a saved model carries the scaling it was trained
+    with, but not trained. Set them from the training split with set_target_scaling()
+    before training. Defaults (mean 0, std 1) mean no scaling.
+    """
     def __init__(self, bgc_mlm, d_model, n_tasks, freeze=False):
         super(BGCRegression, self).__init__()
         self.bgc_mlm = bgc_mlm
@@ -291,10 +353,34 @@ class BGCRegression(torch.nn.Module):
         )
         self.output = torch.nn.Sequential(torch.nn.Linear(int(d_model), n_tasks))
         self.d_model = d_model
+        self.register_buffer("target_mean", torch.zeros(n_tasks))
+        self.register_buffer("target_std", torch.ones(n_tasks))
+
+    @torch.no_grad()
+    def set_target_scaling(self, train_values):
+        """
+        Per-target mean and standard deviation of train_values (n_bgcs, n_tasks), the
+        TRAINING split only. NaN values are ignored. A target with standard deviation 0
+        (constant) or undefined gets std 1, so it is only shifted.
+        """
+        values = torch.as_tensor(np.asarray(train_values, dtype=np.float64))
+        mean = torch.nanmean(values, dim=0)
+        std = torch.sqrt(torch.nanmean((values - mean) ** 2, dim=0))  # population std, as sklearn StandardScaler
+        std = torch.where(torch.isfinite(std) & (std > 0), std, torch.ones_like(std))
+        mean = torch.where(torch.isfinite(mean), mean, torch.zeros_like(mean))
+        self.target_mean.copy_(mean.to(self.target_mean))
+        self.target_std.copy_(std.to(self.target_std))
+
+    def scale(self, values):
+        """ Original units -> standardized: (y - mean) / std """
+        return (values - self.target_mean) / self.target_std
+
+    def unscale(self, predictions):
+        """ Standardized -> original units: z * std + mean """
+        return predictions * self.target_std + self.target_mean
 
     def forward(self, x):
-        x = self.bgc_mlm(x)
-        x = torch.mean(x, 1)
+        x = masked_mean(self.bgc_mlm(x), x)
         x = self.dense_layers(x)
         x = self.output(x)
         return x

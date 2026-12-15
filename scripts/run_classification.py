@@ -7,14 +7,15 @@ Reproduces classificationTask.py from the original repo (main branch), updated f
   - the SQLite database from bgc_reprocessing.py and its tokenization
     (BGCs encoded exactly as for pretraining: src.data.loading)
   - the token list written by run_pretraining.py
-  - PyTorch Lightning (same optimizer, learning-rate schedule and loss)
+  - PyTorch Lightning (same optimizer and loss; Version 3 learning-rate schedule:
+    --lr is the peak, linear warmup over --warmup_fraction of the steps, then cosine decay)
 
 Usage (from the repository root):
     python scripts/run_classification.py <PRETRAINED_MODEL> <UNKNOWN_THRESHOLD> <MAX_BGC_LENGTH> \
         <D_MODEL> <N_LAYERS> <HEADS> <DROPOUT> <BATCH_SIZE> <DATABASE_FILE> <CLASSIFICATION_LABELS_FILE> \
         [--seed 0] [--model_output classification] [--freeze 1] [--epochs 50] [--use_pos_weights 1] \
         [--write_metrics 1] [--train_fraction 0.9] [--bgc_list FILE] [--token_list_file FILE] \
-        [--num_workers N] [--log_freq 100] [--evaluate_only [--eval_minimal_output 1]] \
+        [--num_workers N] [--log_freq 100] [--lr LR] [--warmup_fraction 0.06] [--evaluate_only [--eval_minimal_output 1]] \
         [--from_scratch --freeze 0]
 
 CLASSIFICATION_LABELS_FILE: CSV, header "bgc_id,<class1>,<class2>,..." then one row of
@@ -48,8 +49,8 @@ from sklearn.metrics import (
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from src.utils import arg_parse
 from src.data.loading import parse_classification_file, load_labeled_token_id_matrix
-from src.data.wrappers import BGCClassificationTokenIdDataset
-from src.models.architecture import BGCMultiLabelClassifier
+from src.data.wrappers import BGCClassificationTokenIdDataset, batch_padding_collate
+from src.models.architecture import BGCMultiLabelClassifier, check_layernorm_keys
 from src.models.wrappers import create_mlm_model
 from src.training.trainer import BGCMultiLabelLightningModule, LossHistoryCallback, default_num_workers, single_process_plugins
 
@@ -72,7 +73,7 @@ def predict(model, dataset, batch_size, device):
     model.eval()
     model.to(device)
     probabilities, labels = [], []
-    for batch in DataLoader(dataset, batch_size=batch_size, shuffle=False):
+    for batch in DataLoader(dataset, batch_size=batch_size, shuffle=False, collate_fn=batch_padding_collate):
         probabilities.append(torch.sigmoid(model(batch["bert_input"].to(device))).cpu())
         labels.append(batch["classification_label"])
     return torch.cat(labels).numpy(), torch.cat(probabilities).numpy()
@@ -211,7 +212,8 @@ def append_overall_summary(metrics, model_name, data_set, classification_file):
 def main(argv=None):
     args = arg_parse.parse_args("run_classification", argv)
     arg_parse.check_from_scratch_freeze(args)
-    torch.manual_seed(args.seed)
+    # --seed for Python's random, NumPy, torch (CPU and CUDA) and DataLoader workers
+    pl.seed_everything(args.seed, workers=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("cuda available")
     print(torch.cuda.is_available())
@@ -241,6 +243,7 @@ def main(argv=None):
         print("Training from scratch (random initialization, no pretrained weights)")
     else:
         state_dict = torch.load(args.model_name, weights_only=True, map_location=device)
+        check_layernorm_keys(state_dict, args.model_name)
         vocab_in_model = state_dict["bgc_mlm.embedding.token.weight"].shape[0]
         if vocab_in_model != len(token_list):
             raise ValueError(f"{args.model_name} was trained with {vocab_in_model} tokens but {token_list_file} "
@@ -295,7 +298,9 @@ def main(argv=None):
     # ---- evaluate only: metrics for every labeled BGC with a trained classifier
     if args.evaluate_only:
         classifier_model = BGCMultiLabelClassifier(mlm.bgc_mlm, args.d_model, y_vals.shape[1], freeze=freeze)
-        classifier_model.load_state_dict(torch.load(args.model_name, weights_only=True, map_location=device))
+        state_dict = torch.load(args.model_name, weights_only=True, map_location=device)
+        check_layernorm_keys(state_dict, args.model_name)
+        classifier_model.load_state_dict(state_dict)
         true_y, predicted_y = predict(classifier_model, classification_dataset, args.batch_size, device)
         rows = classification_metrics(classification_types, [("test", true_y, predicted_y)])
         append_class_summary(rows, args.model_name, args.data_set, args.classification_file)
@@ -314,11 +319,14 @@ def main(argv=None):
 
     num_workers = default_num_workers() if args.num_workers is None else args.num_workers
     train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True,
-                              pin_memory=torch.cuda.is_available(), num_workers=num_workers)
+                              pin_memory=torch.cuda.is_available(), num_workers=num_workers,
+                              collate_fn=batch_padding_collate)  # pad each batch to its longest BGC
     # Original validated with a fixed batch size of 64
-    val_loader = DataLoader(val_set, batch_size=64, shuffle=False, num_workers=num_workers)
+    val_loader = DataLoader(val_set, batch_size=64, shuffle=False, num_workers=num_workers,
+                            collate_fn=batch_padding_collate)
 
-    pl_module = BGCMultiLabelLightningModule(classifier_model, pos_weights, d_model=args.d_model, warmup_steps=1000)
+    pl_module = BGCMultiLabelLightningModule(classifier_model, pos_weights, lr=arg_parse.finetune_lr(args),
+        warmup_fraction=args.warmup_fraction)
     loss_history = LossHistoryCallback(write_fn=write_loss_file, write_epochs=(10, 20), log_freq=args.log_freq)
     trainer = pl.Trainer(
         max_epochs=args.epochs,
@@ -331,6 +339,7 @@ def main(argv=None):
         enable_progress_bar=False  # LossHistoryCallback prints every log_freq batches instead
     )
     print(f"DataLoader workers: {num_workers}")
+    print(f"Peak learning rate: {arg_parse.finetune_lr(args):g}" + ("" if args.lr is not None else " (default for this --freeze/--from_scratch setting)"))
     print("Starting Training with PyTorch Lightning...")
     trainer.fit(pl_module, train_loader, val_loader)
     write_loss_file(loss_history.train_loss_list, loss_history.val_loss_list)

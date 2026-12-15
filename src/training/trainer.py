@@ -22,14 +22,36 @@ from ..models.factory import (
         cosine_distance_matrix
     )
 from ..models.architecture import BGC_MLM, MLM
-from ..data.wrappers import MLMTokenIdDataset
+from ..data.wrappers import MLMTokenIdDataset, batch_padding_collate
 from ..data.loading import load_token_id_matrix
+from ..utils import arg_parse
+
+
+def warmup_cosine_factor(step, warmup_steps, total_steps):
+    """
+    Learning-rate multiplier for optimizer step `step` (0-based): rises linearly to 1
+    over warmup_steps (1/warmup_steps at the first step), then follows a cosine from 1
+    down to 0 at the last step (total_steps - 1). The peak learning rate is reached at
+    the end of warmup, so lr * factor never exceeds lr.
+    """
+    if step < warmup_steps:
+        return (step + 1) / warmup_steps
+    # 0 at the first step after warmup, 1 at the last step
+    progress = min(1.0, (step - warmup_steps) / max(1, total_steps - warmup_steps - 1))
+    return 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
 class BaseLightningModule(pl.LightningModule):
     """
     Abstract base class for all BGC Lightning modules.
-    Handles optimization scheduling and common setup.
+    Handles the optimizer and learning-rate schedule.
+
+    Optimizer: AdamW(weight_decay=0.01, betas=(0.9, 0.999)), as the original.
+    Schedule (Version 3; replaces the original ScheduledOptim formula): lr is the peak
+    learning rate. Linear warmup from lr/warmup_steps to lr over the first
+    warmup_fraction of all training steps, then cosine decay to 0 at the end of
+    training. The total number of steps comes from the Lightning trainer
+    (epochs x batches per epoch).
     """
     def __init__(
         self,
@@ -37,59 +59,44 @@ class BaseLightningModule(pl.LightningModule):
         lr=1e-4,
         weight_decay=0.01,
         betas=(0.9, 0.999),
-        warmup_steps=1000,
-        d_model=None
+        warmup_fraction=0.06,
     ):
         super().__init__()
+        if lr <= 0:
+            raise ValueError(f"Learning rate must be > 0, got {lr}")
+        if not 0 <= warmup_fraction < 1:
+            raise ValueError(f"warmup_fraction must be in [0, 1), got {warmup_fraction}")
         self.model = model
         self.lr = lr
         self.weight_decay = weight_decay
         self.betas = betas
-        self.warmup_steps = warmup_steps
-        
-        # Try to infer d_model if not provided, for the scheduler
-        if d_model is None:
-            if hasattr(model, 'd_model'):
-                self.d_model = model.d_model
-            elif hasattr(model, 'bgc_mlm') and hasattr(model.bgc_mlm, 'd_model'):
-                self.d_model = model.bgc_mlm.d_model
-            else:
-                self.d_model = 256 # Fallback default or raise error?
-                print("Warning: d_model not found, using default 256 for scheduler")
-        else:
-            self.d_model = d_model
-
+        self.warmup_fraction = warmup_fraction
         self.save_hyperparameters(ignore=['model'])
 
     def forward(self, x):
         return self.model(x)
 
     def configure_optimizers(self):
-        # Initialize optimizer
         optimizer = AdamW(
-            self.model.parameters(), 
-            lr=self.d_model**(-0.5), # Initial LR for Custom Schedule
-            betas=self.betas, 
+            self.model.parameters(),
+            lr=self.lr,  # peak learning rate; the scheduler multiplies it by a factor <= 1
+            betas=self.betas,
             weight_decay=self.weight_decay
         )
 
-        # Custom Scheduler Logic mimicking ScheduledOptim
-        def lr_lambda(step):
-            # step counts from 0, original code increments first then calculates
-            current_step = step + 1 
-            if current_step < self.warmup_steps:
-                return np.power(self.warmup_steps, -1.7) * current_step
-            else:
-                return np.min([
-                    np.power(current_step, -0.45),
-                    np.power(self.warmup_steps, -0.7)
-                ])
+        total_steps = int(self.trainer.estimated_stepping_batches)
+        warmup_steps = round(self.warmup_fraction * total_steps)
+        if self.warmup_fraction > 0:
+            warmup_steps = max(1, warmup_steps)
+        print(f"Learning rate: peak {self.lr:g}; linear warmup over {warmup_steps} of {total_steps} steps "
+              f"(warmup_fraction {self.warmup_fraction:g}), then cosine decay to 0", flush=True)
 
         scheduler = {
-            'scheduler': torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda),
+            'scheduler': torch.optim.lr_scheduler.LambdaLR(
+                optimizer, lambda step: warmup_cosine_factor(step, warmup_steps, total_steps)),
             'interval': 'step',
             'frequency': 1,
-            'name': 'custom_scheduler'
+            'name': 'warmup_cosine'
         }
         return [optimizer], [scheduler]
 
@@ -177,24 +184,32 @@ class BGCMultiLabelLightningModule(BaseLightningModule):
 
 
 class BGCRegressionLightningModule(BaseLightningModule):
+    """
+    MSE on standardized targets: the model (BGCRegression) predicts (y - mean) / std
+    with the training-split mean/std stored in the model, so every target contributes
+    on the same scale and the logged losses are in standardized units.
+    """
     def __init__(self, model, **kwargs):
         super().__init__(model, **kwargs)
         self.criterion = torch.nn.MSELoss()
 
-    def training_step(self, batch, batch_idx):
+    def _loss(self, batch):
         model_output = self.model.forward(batch["bert_input"])
-        loss = self.criterion(model_output, batch["regression_value"].float())
+        return self.criterion(model_output, self.model.scale(batch["regression_value"].float()))
+
+    def training_step(self, batch, batch_idx):
+        loss = self._loss(batch)
         self.log("train_loss", loss, prog_bar=True)
         return loss
 
     def validation_step(self, batch, batch_idx):
-        model_output = self.model.forward(batch["bert_input"])
-        loss = self.criterion(model_output, batch["regression_value"].float())
+        loss = self._loss(batch)
         self.log("val_loss", loss, prog_bar=True)
         return loss
-        
+
     def predict_step(self, batch, batch_idx):
-        return self.model.forward(batch["bert_input"])
+        # original units
+        return self.model.unscale(self.model.forward(batch["bert_input"]))
 
 
 class BGCMetricLightningModule(BaseLightningModule):
@@ -367,7 +382,8 @@ class LossHistoryCallback(pl.Callback):
                 "epoch": trainer.current_epoch,
                 "iter": batch_idx,
                 "avg_loss": self._train_sum / self._train_n,
-                "loss": loss
+                "loss": loss,
+                "lr": trainer.optimizers[0].param_groups[0]["lr"] if trainer.optimizers else None
             }
             print(str(post_fix), flush=True)
 
@@ -412,7 +428,11 @@ class BGCTrainer:
         for k, v in self.args_dict.items():
             print(f"{k}: {v}")
 
-        torch.manual_seed(self.args_dict["seed"])
+        # Seeds Python's random, NumPy and torch (CPU and CUDA) with --seed; workers=True
+        # also gives each DataLoader worker its own reproducible seed (masking runs in the
+        # workers). seed_everything calls torch.manual_seed(seed), so random_split gives the
+        # same train/val split as before (topKPrediction.py rebuilds it that way).
+        pl.seed_everything(self.args_dict["seed"], workers=True)
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         torch.set_num_threads(self.args_dict.get("thread_count", 8))
 
@@ -541,22 +561,24 @@ class BGCTrainer:
             batch_size=self.args_dict["batch_size"], 
             shuffle=True, 
             pin_memory=True,
-            num_workers=self.num_workers
+            num_workers=self.num_workers,
+            collate_fn=batch_padding_collate  # pad each batch to its longest BGC
         )
         # Original validated with a fixed batch size of 64
         val_loader = DataLoader(
             self.val_set,
             batch_size=64,
             shuffle=False,
-            num_workers=self.num_workers
+            num_workers=self.num_workers,
+            collate_fn=batch_padding_collate
         )
 
         # Initialize Lightning Module
         pl_module = MLMLightningModule(
-            self.mlm, 
+            self.mlm,
             vocab_size=len(self.token_list),
-            d_model=self.args_dict["d_model"],
-            warmup_steps=1000 # Configurable?
+            lr=arg_parse.PRETRAINING_LR if self.args_dict.get("lr") is None else self.args_dict["lr"],
+            warmup_fraction=self.args_dict.get("warmup_fraction", arg_parse.DEFAULT_WARMUP_FRACTION)
         )
 
         self.loss_history = LossHistoryCallback(

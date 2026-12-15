@@ -1,7 +1,33 @@
 import torch
 import random
 from torch.utils.data import Dataset
+from torch.utils.data.dataloader import default_collate
 from src.data.datasets import BGCDataset
+
+
+# Per-position token keys of the dataset items; trimmed by batch_padding_collate
+SEQUENCE_KEYS = ("bert_input", "bert_label")
+
+
+def batch_padding_collate(batch):
+    """
+    collate_fn for DataLoader: batch padding.
+
+    Datasets store every BGC padded to max_bgc_length. This stacks the items as the
+    default collate does, then cuts bert_input and bert_label to the length of the
+    longest BGC in the batch (its last non-PAD position, i.e. its SEP), so a batch of
+    short BGCs is not processed at max_bgc_length. Only PAD positions are removed.
+    The last non-PAD position is used rather than the number of non-PAD tokens because
+    the MLM random replacement can put a PAD (index 0) inside a sequence.
+    """
+    batch = default_collate(batch)
+    tokens = batch["bert_input"]
+    positions = torch.arange(1, tokens.size(1) + 1, device=tokens.device)
+    length = int(((tokens != 0) * positions).max())
+    for key in SEQUENCE_KEYS:
+        if key in batch:
+            batch[key] = batch[key][:, :max(length, 1)]
+    return batch
 
 class MLMDataset(Dataset):
     def __init__(self, data, token_list, seq_len=20):
@@ -57,10 +83,15 @@ class MLMTokenIdDataset(Dataset):
 
     Masking matches MLMDataset.maskSequence: CLS/SEP/PAD are never selected;
     other tokens are selected with p=0.15 and replaced with MASK (80%), a random
-    token from the whole vocabulary (10%) or left unchanged (10%). Labels are the
-    original token index at selected positions and 0 (PAD, ignored by the loss)
-    elsewhere. Random numbers come from torch instead of Python's random module,
-    so the masks are not identical to MLMDataset's but have the same distribution.
+    token (10%) or left unchanged (10%). Labels are the original token index at
+    selected positions and 0 (PAD, ignored by the loss) elsewhere. Random numbers
+    come from torch instead of Python's random module.
+
+    Difference from MLMDataset (and the original): the random token is drawn
+    uniformly from the vocabulary without the special tokens PAD, CLS, SEP and MASK
+    (UNK and the structural tokens <gene>, <short-gap>, <long-gap> can be drawn).
+    The original drew from the whole vocabulary, so a token could be replaced by
+    PAD, which the attention mask then treated as padding.
     """
     def __init__(self, data, token_list, seq_len=20):
         self.seq_len = seq_len
@@ -72,6 +103,12 @@ class MLMTokenIdDataset(Dataset):
         self.sep_id = token_list.index("SEP")
         self.mask_id = token_list.index("MASK")
         self.vocab_size = len(token_list)
+        # Token indices the random replacement can draw from: all but PAD/CLS/SEP/MASK
+        excluded = {self.pad_id, self.cls_id, self.sep_id, self.mask_id}
+        self.random_token_ids = torch.tensor(
+            [i for i in range(self.vocab_size) if i not in excluded], dtype=torch.long)
+        if len(self.random_token_ids) == 0:
+            raise ValueError("token_list has no tokens besides PAD/CLS/SEP/MASK to use for random replacement")
 
     def __len__(self):
         return self.corpus_lines
@@ -87,7 +124,8 @@ class MLMTokenIdDataset(Dataset):
 
         output = sequence.clone()
         output[to_mask] = self.mask_id
-        output[to_random] = torch.randint(self.vocab_size, (int(to_random.sum()),))
+        output[to_random] = self.random_token_ids[
+            torch.randint(len(self.random_token_ids), (int(to_random.sum()),))]
         output_label = torch.where(selected, sequence, torch.zeros_like(sequence))
         return {"bert_input": output, "bert_label": output_label}
 

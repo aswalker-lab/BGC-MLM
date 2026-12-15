@@ -7,7 +7,8 @@ Reproduces regressionTask.py from the original repo (main branch), updated for:
   - the SQLite database from bgc_reprocessing.py and its tokenization
     (BGCs encoded exactly as for pretraining: src.data.loading)
   - the token list written by run_pretraining.py
-  - PyTorch Lightning (same optimizer, learning-rate schedule and loss)
+  - PyTorch Lightning (same optimizer and loss; Version 3 learning-rate schedule:
+    --lr is the peak, linear warmup over --warmup_fraction of the steps, then cosine decay)
 --from_scratch (requires --freeze 0) covers regressionTaksFromScratch.py and --evaluate_only covers
 regressionTaskTest.py.
 
@@ -15,16 +16,21 @@ Usage (from the repository root):
     python scripts/run_regression.py <PRETRAINED_MODEL> <UNKNOWN_THRESHOLD> <MAX_BGC_LENGTH> \
         <D_MODEL> <N_LAYERS> <HEADS> <DROPOUT> <BATCH_SIZE> <DATABASE_FILE> <REGRESSION_VALUES_FILE> \
         [--seed 0] [--model_output regression] [--freeze 1] [--epochs 400] [--train_fraction 0.9] \
-        [--bgc_list FILE] [--token_list_file FILE] [--num_workers N] [--log_freq 100] \
+        [--bgc_list FILE] [--token_list_file FILE] [--num_workers N] [--log_freq 100] [--lr LR] [--warmup_fraction 0.06] \
         [--evaluate_only [--eval_minimal_output 1]] [--from_scratch --freeze 0]
 
 REGRESSION_VALUES_FILE: CSV, header "bgc_id,<target1>,<target2>,..." then one row of
 numeric values per BGC. bgc_id is matched to database rows by locus/region (see
 src.data.loading.bgc_name_candidates), e.g. MIBiG IDs such as BGC0000002.
 
+Targets are standardized for training: (value - mean) / std per target, with the mean and
+std of the training split, stored in the saved model (BGCRegression.target_mean/target_std).
+Metrics, plots and predictions are in the original units (predictions are unscaled with the
+stored values, also with --evaluate_only); the loss file is in standardized units.
+
 Outputs (training):
     <PRETRAINED_MODEL>_<model_output>                   regression model state_dict (as the original)
-    regression_loss_file.txt                            epoch,train_loss,val_loss (as the original)
+    regression_loss_file.txt                            epoch,train_loss,val_loss (MSE of standardized targets)
     <target>.png                                        true vs predicted, train blue / val orange (as the original)
     <PRETRAINED_MODEL>_<model_output>_metrics.csv       per-target MSE/MAE/Pearson (new; the original only printed them)
     <PRETRAINED_MODEL>_<model_output>_predictions.csv   per-BGC true and predicted values (new)
@@ -53,8 +59,8 @@ import matplotlib.pyplot as plt
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from src.utils import arg_parse
 from src.data.loading import parse_regression_file, load_labeled_token_id_matrix
-from src.data.wrappers import BGCRegressionTokenIdDataset
-from src.models.architecture import BGCRegression
+from src.data.wrappers import BGCRegressionTokenIdDataset, batch_padding_collate
+from src.models.architecture import BGCRegression, check_layernorm_keys
 from src.models.wrappers import create_mlm_model
 from src.training.trainer import BGCRegressionLightningModule, LossHistoryCallback, default_num_workers, single_process_plugins
 
@@ -73,12 +79,16 @@ def write_loss_file(train_loss_list, val_loss_list, path="regression_loss_file.t
 
 @torch.no_grad()
 def predict(model, dataset, batch_size, device):
-    """ Predictions and true values, in dataset order (original BGCRegressionTrainier.predict). """
+    """
+    Predictions and true values in the original (unscaled) units, in dataset order
+    (original BGCRegressionTrainier.predict). The model predicts standardized values;
+    model.unscale applies the training-split mean/std stored in the model.
+    """
     model.eval()
     model.to(device)
     predictions, values = [], []
-    for batch in DataLoader(dataset, batch_size=batch_size, shuffle=False):
-        predictions.append(model(batch["bert_input"].to(device)).cpu())
+    for batch in DataLoader(dataset, batch_size=batch_size, shuffle=False, collate_fn=batch_padding_collate):
+        predictions.append(model.unscale(model(batch["bert_input"].to(device))).cpu())
         values.append(batch["regression_value"])
     return torch.cat(values).numpy(), torch.cat(predictions).numpy()
 
@@ -128,11 +138,18 @@ def plot_true_vs_predicted(regression_types, splits, path_fn):
         plt.close()
 
 
-def write_metrics_file(rows, path):
+def write_metrics_file(rows, path, model):
+    """ Metrics are in original units; target_mean/target_std are the scaling stored in the model. """
+    means, stds = model.target_mean.tolist(), model.target_std.tolist()
+    targets = list(dict.fromkeys(row["target"] for row in rows))
+    scaling = {t: (means[i], stds[i]) for i, t in enumerate(targets)} if len(targets) == len(means) else {}
     with open(path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["target", "split", "n", "mse", "mae", "pearson_r", "pearson_p"])
+        writer = csv.DictWriter(f, fieldnames=["target", "split", "n", "mse", "mae", "pearson_r", "pearson_p",
+                                               "target_mean", "target_std"])
         writer.writeheader()
-        writer.writerows(rows)
+        for row in rows:
+            mean, std = scaling.get(row["target"], ("", ""))
+            writer.writerow({**row, "target_mean": mean, "target_std": std})
     print(f"Metrics written to {path}")
 
 
@@ -162,10 +179,17 @@ def append_test_summary(rows, model_name, data_set, regression_file):
     print(f"Summary appended to {path}")
 
 
+def print_target_scaling(regression_types, model):
+    print("Target scaling (training split; the model predicts (value - mean) / std):")
+    for t, m, s in zip(regression_types, model.target_mean.tolist(), model.target_std.tolist()):
+        print(f"  {t}: mean {m:.6g}, std {s:.6g}")
+
+
 def main(argv=None):
     args = arg_parse.parse_args("run_regression", argv)
     arg_parse.check_from_scratch_freeze(args)
-    torch.manual_seed(args.seed)
+    # --seed for Python's random, NumPy, torch (CPU and CUDA) and DataLoader workers
+    pl.seed_everything(args.seed, workers=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print("cuda available")
     print(torch.cuda.is_available())
@@ -195,6 +219,7 @@ def main(argv=None):
         print("Training from scratch (random initialization, no pretrained weights)")
     else:
         state_dict = torch.load(args.model_name, weights_only=True, map_location=device)
+        check_layernorm_keys(state_dict, args.model_name)
         vocab_in_model = state_dict["bgc_mlm.embedding.token.weight"].shape[0]
         if vocab_in_model != len(token_list):
             raise ValueError(f"{args.model_name} was trained with {vocab_in_model} tokens but {token_list_file} "
@@ -247,7 +272,13 @@ def main(argv=None):
     # ---- evaluate only (regressionTaskTest.py): metrics for every BGC with values
     if args.evaluate_only:
         regression_model = BGCRegression(mlm.bgc_mlm, args.d_model, n_tasks, freeze=True)
-        regression_model.load_state_dict(torch.load(args.model_name, weights_only=True, map_location=device))
+        state_dict = torch.load(args.model_name, weights_only=True, map_location=device)
+        check_layernorm_keys(state_dict, args.model_name)
+        if "target_mean" not in state_dict:
+            raise ValueError(f"{args.model_name} has no target scaling (target_mean/target_std): it was "
+                             "trained before targets were standardized. Retrain it with the current code.")
+        regression_model.load_state_dict(state_dict)
+        print_target_scaling(regression_types, regression_model)
         true_y, predicted_y = predict(regression_model, regression_dataset, args.batch_size, device)
         rows = regression_metrics(regression_types, [("test", true_y, predicted_y)])
         append_test_summary(rows, args.model_name, args.data_set, args.regression_file)
@@ -255,7 +286,7 @@ def main(argv=None):
             return
         plot_true_vs_predicted(regression_types, [("test", true_y, predicted_y)],
                                lambda t: f"{t}_{db_name}.png")
-        write_metrics_file(rows, output_path + "_metrics.csv")
+        write_metrics_file(rows, output_path + "_metrics.csv", regression_model)
         write_predictions_file(regression_types, [("test", bgc_names, true_y, predicted_y)],
                                output_path + "_predictions.csv")
         return
@@ -265,14 +296,21 @@ def main(argv=None):
     print(f"train len {len(train_set)}, val len {len(val_set)}")
 
     regression_model = BGCRegression(mlm.bgc_mlm, args.d_model, n_tasks, freeze=freeze)
+    # Standardize the targets with the mean/std of the TRAINING split only (stored in the
+    # model, so evaluation and prediction use the same values)
+    regression_model.set_target_scaling(y_vals[train_set.indices])
+    print_target_scaling(regression_types, regression_model)
 
     num_workers = default_num_workers() if args.num_workers is None else args.num_workers
     train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True,
-                              pin_memory=torch.cuda.is_available(), num_workers=num_workers)
+                              pin_memory=torch.cuda.is_available(), num_workers=num_workers,
+                              collate_fn=batch_padding_collate)  # pad each batch to its longest BGC
     # Original validated with a fixed batch size of 64
-    val_loader = DataLoader(val_set, batch_size=64, shuffle=False, num_workers=num_workers)
+    val_loader = DataLoader(val_set, batch_size=64, shuffle=False, num_workers=num_workers,
+                            collate_fn=batch_padding_collate)
 
-    pl_module = BGCRegressionLightningModule(regression_model, d_model=args.d_model, warmup_steps=1000)
+    pl_module = BGCRegressionLightningModule(regression_model, lr=arg_parse.finetune_lr(args),
+        warmup_fraction=args.warmup_fraction)
     # Original wrote the loss file after epochs 10, 20 and 50, and at the end
     loss_history = LossHistoryCallback(write_fn=write_loss_file, write_epochs=(10, 20, 50), log_freq=args.log_freq)
     trainer = pl.Trainer(
@@ -286,6 +324,7 @@ def main(argv=None):
         enable_progress_bar=False  # LossHistoryCallback prints every log_freq batches instead
     )
     print(f"DataLoader workers: {num_workers}")
+    print(f"Peak learning rate: {arg_parse.finetune_lr(args):g}" + ("" if args.lr is not None else " (default for this --freeze/--from_scratch setting)"))
     print("Starting Training with PyTorch Lightning...")
     trainer.fit(pl_module, train_loader, val_loader)
     write_loss_file(loss_history.train_loss_list, loss_history.val_loss_list)
@@ -297,7 +336,7 @@ def main(argv=None):
     splits = [("train", train_true, train_predictions), ("val", val_true, val_predictions)]
     rows = regression_metrics(regression_types, splits)
     plot_true_vs_predicted(regression_types, splits, lambda t: f"{t}.png")
-    write_metrics_file(rows, output_path + "_metrics.csv")
+    write_metrics_file(rows, output_path + "_metrics.csv", regression_model)
     write_predictions_file(
         regression_types,
         [("train", [bgc_names[i] for i in train_set.indices], train_true, train_predictions),
