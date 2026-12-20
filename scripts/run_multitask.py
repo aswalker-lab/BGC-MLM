@@ -59,7 +59,9 @@ labeled BGCs of the training split.
 
 Outputs:
     <PRETRAINED_MODEL>_<model_output>                 multitask model state_dict
-    multitask_loss_file.txt                           epoch,train_loss,val_loss
+    multitask_loss_file.txt                           header row, then per epoch:
+                                                      epoch,train_loss,val_loss,
+                                                      train_loss_<task>...,val_loss_<task>...
     <PRETRAINED_MODEL>_<model_output>_metrics.csv     per-task, per-output metrics
 Outputs (--evaluate_only, PRETRAINED_MODEL = a trained multitask model):
     <DATABASE>_<TASK_FILE>_multitask.txt              one line per task output, appended
@@ -99,11 +101,47 @@ def load_token_list(path):
         return [line.replace("\n", "") for line in token_list_file]
 
 
-def write_loss_file(train_loss_list, val_loss_list, path="multitask_loss_file.txt"):
-    """ Same format as the single-task scripts: epoch,train_loss,val_loss. """
+def write_loss_file(train_loss_list, val_loss_list, task_names=(), task_loss_history=None,
+                    path="multitask_loss_file.txt"):
+    """
+    One row per epoch: epoch,train_loss,val_loss as the single-task scripts, then the
+    unweighted loss of each task, first on the training split (train_loss_<task>, in
+    task-file order) and then on the validation split (val_loss_<task>). A header row
+    names the columns. A task with no labeled batch in an epoch has an empty field.
+    task_loss_history: BGCMultiTaskLightningModule.task_loss_history.
+    """
+    history = task_loss_history or {"train": [], "val": []}
+    fmt = lambda value: "" if value is None else str(value)
     with open(path, 'w') as loss_outfile:
+        loss_outfile.write(",".join(["epoch", "train_loss", "val_loss"]
+                                    + [f"train_loss_{name}" for name in task_names]
+                                    + [f"val_loss_{name}" for name in task_names]) + "\n")
         for i in range(0, len(train_loss_list)):
-            loss_outfile.write(str(i) + "," + str(train_loss_list[i]) + "," + str(val_loss_list[i]) + "\n")
+            row = [str(i), str(train_loss_list[i]), str(val_loss_list[i])]
+            for stage in ("train", "val"):
+                per_task = history[stage][i] if i < len(history[stage]) else [None] * len(task_names)
+                row += [fmt(value) for value in per_task]
+            loss_outfile.write(",".join(row) + "\n")
+
+
+class PeriodicLossFileCallback(pl.Callback):
+    """
+    Writes the loss file after the epochs in write_epochs (and write_loss_file is called
+    again at the end of training). It writes in on_train_epoch_end, which Lightning calls
+    after validation and after BGCMultiTaskLightningModule.on_validation_epoch_end, so the
+    per-task losses of that epoch are already recorded. LossHistoryCallback's own write_fn
+    runs before that hook, which would leave the last row's per-task fields empty.
+    """
+    def __init__(self, loss_history, task_names, write_epochs=(10, 20)):
+        super().__init__()
+        self.loss_history = loss_history
+        self.task_names = task_names
+        self.write_epochs = set(write_epochs)
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        if trainer.current_epoch in self.write_epochs:
+            write_loss_file(self.loss_history.train_loss_list, self.loss_history.val_loss_list,
+                            self.task_names, pl_module.task_loss_history)
 
 
 @torch.no_grad()
@@ -470,14 +508,17 @@ def main(argv=None):
     pl_module = BGCMultiTaskLightningModule(model, task_specs, pos_weights=pos_weights,
                                             lr=arg_parse.finetune_lr(args),
                                             warmup_fraction=args.warmup_fraction)
-    loss_history = LossHistoryCallback(write_fn=write_loss_file, write_epochs=(10, 20), log_freq=args.log_freq)
+    # the loss file is written by PeriodicLossFileCallback, so it includes the per-task losses
+    loss_history = LossHistoryCallback(write_fn=None, log_freq=args.log_freq)
+    task_names = [spec["name"] for spec in task_specs]
+    loss_file_writer = PeriodicLossFileCallback(loss_history, task_names, write_epochs=(10, 20))
     trainer = pl.Trainer(
         max_epochs=args.epochs,
         accelerator="auto",
         devices=1,
         enable_checkpointing=True,
         default_root_dir=os.getcwd(),
-        callbacks=[loss_history],
+        callbacks=[loss_history, loss_file_writer],
         plugins=single_process_plugins(),  # ignore Slurm --ntasks (single process)
         enable_progress_bar=False  # LossHistoryCallback prints every log_freq batches instead
     )
@@ -486,7 +527,8 @@ def main(argv=None):
           + ("" if args.lr is not None else " (default for this --freeze/--from_scratch setting)"))
     print("Starting Training with PyTorch Lightning...")
     trainer.fit(pl_module, train_loader, val_loader)
-    write_loss_file(loss_history.train_loss_list, loss_history.val_loss_list)
+    write_loss_file(loss_history.train_loss_list, loss_history.val_loss_list, task_names,
+                    pl_module.task_loss_history)
 
     if args.write_metrics == 0:
         torch.save(model.state_dict(), output_path)

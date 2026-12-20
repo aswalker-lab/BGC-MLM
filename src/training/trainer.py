@@ -254,6 +254,14 @@ class BGCMultiTaskLightningModule(BaseLightningModule):
         for k, weights in enumerate(pos_weights):
             if weights is not None:
                 self.register_buffer(f"pos_weights_{k}", torch.as_tensor(weights, dtype=torch.float))
+        # per-task loss sums over the current epoch, for the per-epoch printout:
+        # stage -> [sum of per-batch losses, number of batches with a label] per task
+        self._epoch_task_losses = {"train": self._empty_task_sums(), "val": self._empty_task_sums()}
+        # one entry per finished epoch: the list epoch_task_losses(stage) gave at its end
+        self.task_loss_history = {"train": [], "val": []}
+
+    def _empty_task_sums(self):
+        return [[0.0, 0] for _ in self.task_specs]
 
     def _log_if_attached(self, name, value, **kwargs):
         """ self.log() only works while the module is attached to a trainer (the tests
@@ -293,6 +301,9 @@ class BGCMultiTaskLightningModule(BaseLightningModule):
             if loss is None:
                 continue
             self._log_if_attached(f"{stage}_loss_{spec['name']}", loss, prog_bar=False)
+            sums = self._epoch_task_losses[stage][task_index]
+            sums[0] += loss.item()
+            sums[1] += 1
             weighted = spec.get("weight", 1.0) * loss
             total = weighted if total is None else total + weighted
             present += 1
@@ -308,6 +319,34 @@ class BGCMultiTaskLightningModule(BaseLightningModule):
 
     def validation_step(self, batch, batch_idx):
         return self._loss(batch, "val")
+
+    def on_train_epoch_start(self):
+        self._epoch_task_losses["train"] = self._empty_task_sums()
+
+    def on_validation_epoch_start(self):
+        self._epoch_task_losses["val"] = self._empty_task_sums()
+
+    def epoch_task_losses(self, stage):
+        """
+        Mean loss of each task over the batches of the current epoch that had a label for
+        it (unweighted, as task_loss returns it), in task order; None for a task with no
+        labeled batch in the epoch.
+        """
+        return [total / n if n else None for total, n in self._epoch_task_losses[stage]]
+
+    def on_validation_epoch_end(self):
+        # Validation runs at the end of each training epoch, so the training sums cover the
+        # whole epoch here. Lightning calls this after the callbacks' hook, so these lines
+        # follow LossHistoryCallback's "EP<n>, train: ..." line.
+        if self._trainer is None or self.trainer.sanity_checking:
+            return
+        fmt = lambda value: "n/a" if value is None else f"{value:.6g}"
+        for stage in ("train", "val"):
+            losses = self.epoch_task_losses(stage)
+            self.task_loss_history[stage].append(losses)
+            per_task = ", ".join(f"{spec['name']}={fmt(value)}" for spec, value
+                                 in zip(self.task_specs, losses))
+            print(f"EP{self.current_epoch}, {stage} loss by task: {per_task}", flush=True)
 
     def predict_step(self, batch, batch_idx):
         """ Per task: regression in original units, multilabel sigmoid, multiclass softmax. """
