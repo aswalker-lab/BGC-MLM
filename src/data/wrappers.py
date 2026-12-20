@@ -374,3 +374,44 @@ class BGCTargetEmbeddingDataset(Dataset):
         target_embedding = self.get_target_embedding(item)
         bgc_object = self.makeItem(bgc, self.token_list, target_embedding)
         return bgc_object
+
+
+class BGCMultiTaskTokenIdDataset(BGCClassificationTokenIdDataset):
+    """
+    Token-index dataset for multitask fine-tuning (run_multitask.py).
+
+    data: int32 numpy array (n_bgcs, seq_len) of token indices from
+    src.data.loading.load_labeled_token_id_matrix.
+    task_targets / task_masks: one array per task, in task order, as returned by
+    src.data.loading.multitask_arrays. Missing labels are 0 in the target with 0 in the
+    mask, so the loss can skip them without NaN reaching the gradient.
+
+    Returns, for n tasks:
+        bert_input        token indices (no masking)
+        bert_label        token indices with CLS/SEP/PAD set to 0 (unused by the heads)
+        task<k>_target    targets of task k: float32 (n_outputs,) for regression and
+                          multilabel, int64 scalar class index for multiclass
+        task<k>_mask      float32, 1 where task k has a label for this BGC: (n_outputs,)
+                          for regression and multilabel, scalar for multiclass
+    Tensors stay on the CPU (see BGCClassificationTokenIdDataset).
+    """
+    def __init__(self, data, token_list, task_targets, task_masks, seq_len=20):
+        if len(task_targets) != len(task_masks):
+            raise ValueError(f"{len(task_targets)} target arrays but {len(task_masks)} mask arrays")
+        super().__init__(data, token_list, None, seq_len=seq_len)
+        self.task_targets = task_targets
+        self.task_masks = task_masks
+
+    def get_classification(self, index):
+        raise NotImplementedError("BGCMultiTaskTokenIdDataset stores one target array per task "
+                                  "(task_targets); use __getitem__")
+
+    def __getitem__(self, item):
+        bert_input = torch.as_tensor(self.get_sent(item), dtype=torch.long)
+        bert_label = torch.where(torch.isin(bert_input, self.special_ids), torch.zeros_like(bert_input), bert_input)
+        batch = {"bert_input": bert_input, "bert_label": bert_label}
+        for k, (targets, mask) in enumerate(zip(self.task_targets, self.task_masks)):
+            dtype = torch.long if targets.ndim == 1 else torch.float32
+            batch[f"task{k}_target"] = torch.as_tensor(targets[item], dtype=dtype)
+            batch[f"task{k}_mask"] = torch.as_tensor(mask[item], dtype=torch.float32)
+        return batch

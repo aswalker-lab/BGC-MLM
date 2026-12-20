@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import os
+import csv
 import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader
@@ -91,12 +92,13 @@ def bgc_name_candidates(row_id, refseq_assembly, locus, region):
     first. For a row with locus "BGC0000002.1", region 1 these are:
         BGC0000002.1.region001, BGC0000002.1_region001, BGC0000002.region001,
         BGC0000002_region001, BGC0000002.1, BGC0000002, <row id>
-    and the same with refseq_assembly in place of locus (skipped when "UNKNOWN").
+    and the same with refseq_assembly in place of locus (skipped when it is "UNKNOWN" or
+    starts with it, e.g. "UNKNOWN:<directory>" for genomes without an assembly accession).
     The version suffix (".1") is dropped so MIBiG IDs such as "BGC0000002" match.
     """
     bases = []
     for b in (locus, refseq_assembly):
-        if b and b != "UNKNOWN":
+        if b and not b.startswith("UNKNOWN"):
             bases.append(b)
             head, _, tail = b.rpartition(".")
             if head and tail.isdigit():
@@ -364,3 +366,330 @@ def load_bgc_tokens(db_path, token_list, max_bgc_length, known_bgcs=None):
         
     print(str(len(bgc_tokens)) + " BGCs under length threshold")
     return bgc_tokens, bgc_names
+
+
+# ---------------------------------------------------------------------------
+# Multitask fine-tuning (run_multitask.py)
+# ---------------------------------------------------------------------------
+
+# Values that mean "no label for this BGC" in a multitask label file
+MISSING_VALUES = {"", "na", "n/a", "nan", "none", "null", "-", "?", "missing"}
+
+TASK_TYPES = ("regression", "multilabel", "multiclass")
+
+
+def _is_missing(value):
+    return value.strip().lower() in MISSING_VALUES
+
+
+# Accepted in the use_pos_weights column of the task spec file
+TRUE_VALUES = {"1", "true", "yes", "y", "t", "on"}
+FALSE_VALUES = {"0", "false", "no", "n", "f", "off"}
+
+
+def _parse_use_pos_weights(value, spec_file_path, line_number, task_type, task_name):
+    """
+    The use_pos_weights column of one task: True, False, or None for "follow the
+    --use_pos_weights command-line flag" (blank, or the column left out).
+    """
+    if value == "":
+        return None
+    key = value.strip().lower()
+    if key in TRUE_VALUES:
+        parsed = True
+    elif key in FALSE_VALUES:
+        parsed = False
+    else:
+        raise ValueError(f"{spec_file_path} line {line_number}: use_pos_weights {value!r} is not 1 or 0 "
+                         f"(also accepted: {', '.join(sorted(TRUE_VALUES | FALSE_VALUES))})")
+    if task_type == "regression":
+        print(f"Warning: {spec_file_path} line {line_number}: use_pos_weights is set on the regression task "
+              f"{task_name!r}, where it does nothing; it only applies to multilabel and multiclass tasks.")
+        return None
+    return parsed
+
+
+def parse_multitask_spec(spec_file_path):
+    """
+    Parses the task spec CSV of run_multitask.py: one row per task, pointing at a label
+    file and saying what kind of task it holds.
+
+    Required columns (header, in any order): label_file, task_type
+        label_file  path to the label CSV (absolute, relative to the working directory,
+                    or relative to the spec file's own directory)
+        task_type   regression, multilabel or multiclass
+    Optional columns:
+        task_name   name used in logs, metrics and saved outputs (default: the label
+                    file name without its extension)
+        weight      weight of this task's loss in the total loss (default 1.0)
+        use_pos_weights  1 or 0: whether this classification task weights its classes by
+                    how rare they are, as --use_pos_weights does in run_classification.py.
+                    Blank (or the column left out) means "follow --use_pos_weights", so
+                    the command line sets the default and this column overrides it per
+                    task. Only used by multilabel and multiclass tasks; a value on a
+                    regression task is ignored with a warning.
+    Column aliases: file/path/labels for label_file, type/task for task_type,
+    name for task_name, loss_weight for weight, class_weights/use_class_weights/
+    pos_weights for use_pos_weights.
+
+    Returns:
+        tasks (list): one dict per task with keys label_file, task_type, task_name,
+                      weight, use_pos_weights (True, False or None for "follow the
+                      command line")
+    """
+    aliases = {"file": "label_file", "path": "label_file", "labels": "label_file",
+               "type": "task_type", "task": "task_type", "name": "task_name",
+               "loss_weight": "weight", "class_weights": "use_pos_weights",
+               "use_class_weights": "use_pos_weights", "pos_weights": "use_pos_weights",
+               "class_weighting": "use_pos_weights"}
+    if not os.path.isfile(spec_file_path):
+        raise FileNotFoundError(f"Task spec file not found: {spec_file_path}")
+    spec_dir = os.path.dirname(os.path.abspath(spec_file_path))
+
+    tasks = []
+    with open(spec_file_path, newline="") as spec_file:
+        reader = csv.DictReader(spec_file)
+        if reader.fieldnames is None:
+            raise ValueError(f"{spec_file_path} is empty; expected a header with label_file,task_type")
+        columns = {}
+        for field in reader.fieldnames:
+            key = (field or "").strip().lower().replace(" ", "_")
+            columns[field] = aliases.get(key, key)
+        if "label_file" not in columns.values() or "task_type" not in columns.values():
+            raise ValueError(f"{spec_file_path} must have a label_file column and a task_type column "
+                             f"(found: {', '.join(str(f) for f in reader.fieldnames)})")
+        for line_number, row in enumerate(reader, start=2):
+            values = {columns[field]: (value or "").strip() for field, value in row.items() if field in columns}
+            label_file = values.get("label_file", "")
+            if not label_file:  # blank line
+                continue
+            task_type = values.get("task_type", "").lower()
+            if task_type not in TASK_TYPES:
+                raise ValueError(f"{spec_file_path} line {line_number}: task_type {task_type!r} is not one of "
+                                 f"{', '.join(TASK_TYPES)}")
+            if not os.path.isfile(label_file):
+                in_spec_dir = os.path.join(spec_dir, label_file)
+                if not os.path.isfile(in_spec_dir):
+                    raise FileNotFoundError(f"{spec_file_path} line {line_number}: label file not found: "
+                                            f"{label_file} (also looked in {spec_dir})")
+                label_file = in_spec_dir
+            weight = values.get("weight", "")
+            try:
+                weight = 1.0 if weight == "" else float(weight)
+            except ValueError:
+                raise ValueError(f"{spec_file_path} line {line_number}: weight {weight!r} is not a number")
+            if weight < 0:
+                raise ValueError(f"{spec_file_path} line {line_number}: weight must be >= 0, got {weight}")
+            task_name = values.get("task_name", "") or os.path.splitext(os.path.basename(label_file))[0]
+            use_pos_weights = _parse_use_pos_weights(
+                values.get("use_pos_weights", ""), spec_file_path, line_number, task_type, task_name)
+            tasks.append({"label_file": label_file, "task_type": task_type,
+                          "task_name": task_name, "weight": weight,
+                          "use_pos_weights": use_pos_weights})
+
+    if not tasks:
+        raise ValueError(f"{spec_file_path} lists no tasks")
+    names = [task["task_name"] for task in tasks]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise ValueError(f"{spec_file_path}: task names must be unique, repeated: {', '.join(duplicates)}")
+    return tasks
+
+
+def _read_label_rows(label_file_path):
+    """
+    Reads a label CSV: returns (output_names, rows) where rows is a list of
+    (bgc_id, [value strings]). A header line is recognized by its first field being
+    bgc_id (as the single-task label files); without one the columns are numbered from
+    0 and every line is data. The first row of a repeated bgc_id wins, as
+    parse_classification_file.
+    """
+    with open(label_file_path, newline="") as label_file:
+        lines = [line.replace("\n", "").replace("\r", "") for line in label_file]
+    lines = [line for line in lines if line.strip() != ""]
+    if not lines:
+        raise ValueError(f"{label_file_path} is empty")
+
+    output_names, rows, seen = None, [], set()
+    for line in lines:
+        split_line = line.split(",")
+        if output_names is None and split_line[0].strip().lower() == "bgc_id":
+            output_names = [name.strip() for name in split_line[1:]]
+            continue
+        bgc_name = split_line[0].strip()
+        if bgc_name in seen:
+            continue
+        seen.add(bgc_name)
+        rows.append((bgc_name, [value.strip() for value in split_line[1:]]))
+
+    if not rows:
+        raise ValueError(f"{label_file_path} has a header but no labeled BGCs")
+    n_columns = len(rows[0][1])
+    if output_names is None:
+        output_names = [str(i) for i in range(n_columns)]
+    for bgc_name, values in rows:
+        if len(values) != len(output_names):
+            raise ValueError(f"{label_file_path}: {bgc_name} has {len(values)} values but the file has "
+                             f"{len(output_names)} columns")
+    if n_columns == 0:
+        raise ValueError(f"{label_file_path} has no value columns (expected bgc_id,<value>,...)")
+    return output_names, rows
+
+
+def parse_multitask_label_file(label_file_path, task_type):
+    """
+    Parses one label file of a multitask run. Missing values (see MISSING_VALUES, e.g. an
+    empty field or NA) are kept as NaN for regression and multilabel, and as -1 for
+    multiclass, so the loss can skip them; a BGC that is not in the file at all has no
+    label for the task.
+
+    regression: bgc_id,<target>,... float values.
+    multilabel: bgc_id,<label>,... 0/1 values, one per label.
+    multiclass: either bgc_id,<class> with one column holding the class of each BGC (the
+        classes are the distinct values, sorted), or bgc_id,<class1>,... one-hot columns
+        (the class is the column equal to 1; a row of all zeros is missing).
+
+    Returns:
+        output_names (list): targets (regression), labels (multilabel) or classes (multiclass)
+        bgc_values (dict): bgc_id -> list of float values (regression, multilabel), or
+                           bgc_id -> int class index, -1 when missing (multiclass)
+    """
+    if task_type not in TASK_TYPES:
+        raise ValueError(f"Unknown task type {task_type!r}; expected one of {', '.join(TASK_TYPES)}")
+    output_names, rows = _read_label_rows(label_file_path)
+
+    if task_type == "regression":
+        bgc_values = {}
+        for bgc_name, values in rows:
+            parsed = []
+            for name, value in zip(output_names, values):
+                if _is_missing(value):
+                    parsed.append(float("nan"))
+                    continue
+                try:
+                    parsed.append(float(value))
+                except ValueError:
+                    raise ValueError(f"{label_file_path}: {bgc_name} has value {value!r} for target {name}, "
+                                     "which is not a number")
+            bgc_values[bgc_name] = parsed
+        return output_names, bgc_values
+
+    if task_type == "multilabel":
+        bgc_values = {}
+        for bgc_name, values in rows:
+            parsed = []
+            for name, value in zip(output_names, values):
+                if _is_missing(value):
+                    parsed.append(float("nan"))
+                    continue
+                try:
+                    label = float(value)
+                except ValueError:
+                    raise ValueError(f"{label_file_path}: {bgc_name} has value {value!r} for label {name}, "
+                                     "expected 0 or 1")
+                if label not in (0.0, 1.0):
+                    raise ValueError(f"{label_file_path}: {bgc_name} has value {value!r} for label {name}, "
+                                     "expected 0 or 1")
+                parsed.append(label)
+            bgc_values[bgc_name] = parsed
+        return output_names, bgc_values
+
+    # multiclass
+    if len(output_names) == 1:  # one column holding the class of each BGC
+        classes = sorted({values[0] for _, values in rows if not _is_missing(values[0])})
+        if not classes:
+            raise ValueError(f"{label_file_path}: no BGC has a class")
+        index_of = {class_name: i for i, class_name in enumerate(classes)}
+        bgc_values = {bgc_name: (-1 if _is_missing(values[0]) else index_of[values[0]])
+                      for bgc_name, values in rows}
+        return classes, bgc_values
+
+    bgc_values = {}  # one-hot columns
+    for bgc_name, values in rows:
+        positives = []
+        for i, (name, value) in enumerate(zip(output_names, values)):
+            if _is_missing(value):
+                continue
+            try:
+                label = float(value)
+            except ValueError:
+                raise ValueError(f"{label_file_path}: {bgc_name} has value {value!r} for class {name}, "
+                                 "expected 0 or 1 (one-hot) in a multiclass file with more than one column")
+            if label not in (0.0, 1.0):
+                raise ValueError(f"{label_file_path}: {bgc_name} has value {value!r} for class {name}, "
+                                 "expected 0 or 1 (one-hot) in a multiclass file with more than one column")
+            if label == 1.0:
+                positives.append(i)
+        if len(positives) > 1:
+            raise ValueError(f"{label_file_path}: {bgc_name} is 1 for {len(positives)} classes "
+                             f"({', '.join(output_names[i] for i in positives)}); a multiclass task allows one "
+                             "class per BGC (use task_type multilabel for more than one)")
+        bgc_values[bgc_name] = positives[0] if positives else -1  # all zeros: no class, treated as missing
+    return output_names, bgc_values
+
+
+def load_multitask_labels(tasks, allowed_names=None):
+    """
+    Reads every task's label file (parse_multitask_spec output) and merges them on bgc_id.
+
+    A BGC that appears in any label file is kept; the tasks whose files do not list it
+    have no label for it, and the loss and metrics skip those tasks for that BGC.
+
+    Returns:
+        task_labels (list): one dict per task, in task order, with keys
+            output_names, bgc_values (as parse_multitask_label_file)
+        all_names (dict): bgc_id -> None for every labeled BGC, in first-seen order
+                          (a dict so it can be passed to load_labeled_token_id_matrix)
+    """
+    task_labels, all_names = [], {}
+    for task in tasks:
+        output_names, bgc_values = parse_multitask_label_file(task["label_file"], task["task_type"])
+        if allowed_names is not None:
+            bgc_values = {name: value for name, value in bgc_values.items() if name in allowed_names}
+        task_labels.append({"output_names": output_names, "bgc_values": bgc_values})
+        for name in bgc_values:
+            all_names.setdefault(name, None)
+    if not all_names:
+        raise ValueError("No labeled BGCs in any of the label files"
+                         + (" after filtering with --bgc_list" if allowed_names is not None else ""))
+    return task_labels, all_names
+
+
+def multitask_arrays(task, task_label, bgc_names):
+    """
+    Target and mask arrays for one task, for the BGCs in bgc_names (the rows of the
+    token matrix, in order).
+
+    Missing values are stored as 0 in the target array and 0 in the mask, so no NaN ever
+    reaches the loss (NaN in a masked-out element still poisons the gradient through
+    torch.where). The mask says which elements have a label; the raw array keeps NaN for
+    the regression scaling, which ignores missing values.
+
+    Returns:
+        targets (np.ndarray): (n_bgcs, n_outputs) float32 for regression and multilabel,
+                              (n_bgcs,) int64 class indices for multiclass
+        mask (np.ndarray): (n_bgcs, n_outputs) float32 for regression and multilabel,
+                           (n_bgcs,) float32 for multiclass; 1 where a label is present
+        raw (np.ndarray or None): (n_bgcs, n_outputs) float64 with NaN for missing,
+                                  for regression tasks (target scaling); None otherwise
+    """
+    bgc_values = task_label["bgc_values"]
+    n_outputs = len(task_label["output_names"])
+
+    if task["task_type"] == "multiclass":
+        targets = np.zeros(len(bgc_names), dtype=np.int64)
+        mask = np.zeros(len(bgc_names), dtype=np.float32)
+        for i, name in enumerate(bgc_names):
+            class_index = bgc_values.get(name, -1)
+            if class_index >= 0:
+                targets[i] = class_index
+                mask[i] = 1.0
+        return targets, mask, None
+
+    raw = np.full((len(bgc_names), n_outputs), np.nan, dtype=np.float64)
+    for i, name in enumerate(bgc_names):
+        if name in bgc_values:
+            raw[i] = bgc_values[name]
+    mask = np.isfinite(raw).astype(np.float32)
+    targets = np.nan_to_num(raw, nan=0.0).astype(np.float32)
+    return targets, mask, (raw if task["task_type"] == "regression" else None)

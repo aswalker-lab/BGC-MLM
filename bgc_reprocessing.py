@@ -192,44 +192,151 @@ def tokenize_record(record, prevalence: Dict[str, int]) -> Tuple[List[str], List
         last_end = d['end']
     return tokens, bgc_products
 
+# --- GENOME METADATA FROM GENBANK HEADERS ---
+# Assembly accession, e.g. GCF_013410065.1 (in DBLINK or in the antiSMASH output directory name)
+ASSEMBLY_RE = re.compile(r'(GC[AF]_\d{9}\.\d+)')
+# WGS contig accessions: 4-letter prefix + 2-digit version + 6+ digit contig number
+# (e.g. NZ_FHGO02000014) or 6-letter prefix + 2-digit version + 7+ digit contig number
+WGS_ACCESSION_RE = re.compile(r'^(?:NZ_)?(?:[A-Z]{4}\d{8,}|[A-Z]{6}\d{9,})(?:\.\d+)?$')
+# antiSMASH shortens record names longer than 16 characters to e.g. "c00001_NZ_JACC..";
+# only WGS-style accessions are that long, and the 4-letter WGS prefix is still visible
+TRUNCATED_WGS_NAME_RE = re.compile(r'^c\d+_(?:NZ_)?[A-Z]{4}')
+# Accessions for complete replicons: RefSeq NC_, GenBank/DDBJ CP and AP (and their NZ_ copies)
+COMPLETE_ACCESSION_RE = re.compile(r'^(?:NC_|NZ_CP|CP|NZ_AP|AP)\d{6}(?:\.\d+)?$')
+COMPLETE_DEFINITION_RE = re.compile(r'complete (?:genome|sequence|chromosome)', re.IGNORECASE)
+DRAFT_DEFINITION_RE = re.compile(
+    r'whole genome shotgun|\bWGS\b|contig|scaffold|draft|NODE_\d|unplaced|unlocalized|partial',
+    re.IGNORECASE)
+COMPLETENESS_FULL_RE = re.compile(r'COMPLETENESS:\s*full\s+length', re.IGNORECASE)
+COMPLETENESS_INCOMPLETE_RE = re.compile(r'COMPLETENESS:\s*incomplete', re.IGNORECASE)
+# Words in a DEFINITION that end a strain name ("... strain NSP M-1 chromosome, complete genome")
+STRAIN_STOP_RE = re.compile(
+    r'^(?:chromosome|plasmid|contig|scaffold|genome|complete|whole|unplaced|unlocalized|'
+    r'node|map|genomic|dna|sequence|draft|partial)', re.IGNORECASE)
+
+def strain_from_definition(definition: str) -> str:
+    """ Strain name after 'strain' or 'str.' in a DEFINITION line, or UNKNOWN. """
+    match = re.search(r'\b(?:strain|str\.)\s+([^,]+)', definition or "")
+    if not match:
+        return "UNKNOWN"
+    words = []
+    for word in match.group(1).split():
+        if STRAIN_STOP_RE.match(word):
+            break
+        words.append(word)
+    return " ".join(words).rstrip(".") or "UNKNOWN"
+
+def record_completeness_signals(record) -> Tuple[List[str], List[str]]:
+    """
+    Checks one GenBank record (a region file or the genomic file) for evidence that it
+    is a complete replicon or a contig/scaffold of a draft assembly.
+    Returns (complete_signals, contig_signals), lists of signal names.
+    """
+    complete, contig = [], []
+    definition = record.description or ""
+    comment = record.annotations.get('comment', "") or ""
+    accessions = {record.id, record.name}
+    accessions.update(record.annotations.get('accessions', []))
+    accessions.discard(None)
+
+    if COMPLETE_DEFINITION_RE.search(definition):
+        complete.append("definition_complete")
+    if DRAFT_DEFINITION_RE.search(definition):
+        contig.append("definition_contig")
+    if COMPLETENESS_FULL_RE.search(comment):
+        complete.append("completeness_full_length")
+    if COMPLETENESS_INCOMPLETE_RE.search(comment):
+        contig.append("completeness_incomplete")
+    if any(COMPLETE_ACCESSION_RE.match(a) for a in accessions):
+        complete.append("complete_accession")
+    if any(WGS_ACCESSION_RE.match(a) for a in accessions):
+        contig.append("wgs_contig_accession")
+    elif any(TRUNCATED_WGS_NAME_RE.match(a) for a in accessions):
+        contig.append("truncated_wgs_name")
+    return complete, contig
+
+def genome_assembly_status(record_signals: List[Tuple[List[str], List[str]]]) -> Tuple[str, str]:
+    """
+    Combines the signals of all records of a genome into (assembly_status, assembly_evidence).
+    Each record is 'complete' (only complete signals), 'contigs' (only contig signals) or
+    undetermined (no signals, or conflicting ones). The genome is:
+      contigs        if any record is 'contigs'
+      complete       if every record is 'complete'
+      not_determined otherwise (no records, or some records undetermined)
+    """
+    statuses = []
+    signal_counts = {}
+    for complete, contig in record_signals:
+        for s in complete + contig:
+            signal_counts[s] = signal_counts.get(s, 0) + 1
+        if complete and not contig:
+            statuses.append("complete")
+        elif contig and not complete:
+            statuses.append("contigs")
+        else:
+            statuses.append("undetermined")
+
+    if "contigs" in statuses:
+        status = "contigs"
+    elif statuses and all(s == "complete" for s in statuses):
+        status = "complete"
+    else:
+        status = "not_determined"
+    evidence = (f"records={len(statuses)}; complete={statuses.count('complete')}; "
+                f"contigs={statuses.count('contigs')}; undetermined={statuses.count('undetermined')}; "
+                "signals: " + (", ".join(f"{s}({n})" for s, n in sorted(signal_counts.items())) or "none"))
+    return status, evidence
+
+def fill_metadata_from_record(genomic_data: Dict, record):
+    """ Fills fields of genomic_data that are still UNKNOWN from a GenBank record's header. """
+    if genomic_data['refseq'] == "UNKNOWN":
+        for xref in record.dbxrefs:
+            match = ASSEMBLY_RE.search(xref) if "Assembly:" in xref else None
+            if match:
+                genomic_data['refseq'] = match.group(1)
+    if genomic_data['taxon'] == "UNKNOWN" and record.annotations.get('taxonomy'):
+        genomic_data['taxon'] = "; ".join(record.annotations['taxonomy'])
+    if genomic_data['source'] == "UNKNOWN" and record.annotations.get('source'):
+        genomic_data['source'] = record.annotations['source']
+    if genomic_data['strain'] == "UNKNOWN":
+        for feat in record.features:
+            if feat.type == "source" and 'strain' in feat.qualifiers:
+                genomic_data['strain'] = feat.qualifiers['strain'][0]
+                break
+        else:
+            genomic_data['strain'] = strain_from_definition(record.description)
+
 def process_directory(directory: str, files: List[str], prevalence: Dict[str, int]) -> Tuple[Dict, List[Dict]]:
-    """ Worker function to process all files in a single terminal directory. """
+    """
+    Worker function to process all files in a single terminal directory (one genome).
+    Genome metadata comes from the genomic file if there is one; fields it does not give
+    are filled from the region files' headers (ORGANISM lineage, SOURCE, DEFINITION),
+    and the assembly accession from the directory name as a last resort.
+    """
     genomic_file = next((f for f in files if "genomic" in os.path.basename(f) and "region" not in os.path.basename(f)), None)
     region_files = [f for f in files if "region" in os.path.basename(f)]
-    
+
     genomic_data = {"refseq": "UNKNOWN", "taxon": "UNKNOWN", "source": "UNKNOWN", "strain": "UNKNOWN"}
-    
+    record_signals = []
+
     # 1. Parse Genomic File for Metadata
     if genomic_file:
         try:
             record = next(SeqIO.parse(genomic_file, "genbank"))
-            # Attempt to extract RefSeq from id or db_xref
-            for xref in record.dbxrefs:
-                if "Assembly:" in xref:
-                    genomic_data['refseq'] = xref[9:]
-            
-            if 'taxonomy' in record.annotations:
-                genomic_data['taxon'] = "; ".join(record.annotations['taxonomy'])
-
-            if 'source' in record.annotations:
-                genomic_data['source'] = record.annotations['source']
-            
-            # Extract strain from source feature
-            for feat in record.features:
-                if feat.type == "source":
-                    genomic_data['strain'] = feat.qualifiers.get('strain', ['UNKNOWN'])[0]
-                    break
+            fill_metadata_from_record(genomic_data, record)
+            record_signals.append(record_completeness_signals(record))
         except Exception as e:
             # Replaced print with pass or logging to prevent log file spam during multiprocessing
-            pass # Fail gracefully, fall back to UNKNOWN
+            pass # Fail gracefully, fall back to the region files / UNKNOWN
 
-    region_data_list = []
-    
-    # 2. Parse Region Files
+    parsed_regions = []
+
+    # 2. Parse Region Files (header metadata from every readable file, tokens only if it has PFAMs)
     for r_file in region_files:
         try:
             record = SeqIO.read(r_file, "genbank")
-            locus = record.name
+            fill_metadata_from_record(genomic_data, record)
+            record_signals.append(record_completeness_signals(record))
             tokens, bgc_products = tokenize_record(record, prevalence)
             if not tokens:
                 continue
@@ -239,17 +346,25 @@ def process_directory(directory: str, files: List[str], prevalence: Dict[str, in
             if match:
                 region_id = match.group(1)
 
-            region_data_list.append({
-                "locus": locus,
-                "refseq": genomic_data['refseq'],
+            parsed_regions.append({
+                "locus": record.name,
                 "tokenized": ", ".join(tokens),
                 "region": int(region_id),
                 "bgc_products": ", ".join(bgc_products)
             })
-            
+
         except Exception as e:
             continue
-            
+
+    # 3. Assembly accession from the directory name (e.g. .../GCF_013410065.1_ASM1341006v1_genomic/)
+    if genomic_data['refseq'] == "UNKNOWN":
+        found = ASSEMBLY_RE.findall(directory)
+        # Otherwise a key unique to this directory, so genomes without an accession do not
+        # collide on one "UNKNOWN" row in GenomicMetadata (refseq_assembly is its primary key)
+        genomic_data['refseq'] = found[-1] if found else f"UNKNOWN:{directory}"
+
+    genomic_data['assembly_status'], genomic_data['assembly_evidence'] = genome_assembly_status(record_signals)
+    region_data_list = [dict(reg, refseq=genomic_data['refseq']) for reg in parsed_regions]
     return genomic_data, region_data_list
 
 def worker_process(directory: str, files: List[str], prevalence: Dict[str, int], queue: mp.Queue):
@@ -273,7 +388,8 @@ def database_writer(queue: mp.Queue):
     cursor = conn.cursor()
     
     cursor.execute('''CREATE TABLE IF NOT EXISTS GenomicMetadata
-                     (refseq_assembly TEXT PRIMARY KEY, taxon TEXT, source TEXT, strain TEXT)''')
+                     (refseq_assembly TEXT PRIMARY KEY, taxon TEXT, source TEXT, strain TEXT,
+                      assembly_status TEXT, assembly_evidence TEXT)''')
     cursor.execute('''CREATE TABLE IF NOT EXISTS RegionSequences
                      (id INTEGER PRIMARY KEY AUTOINCREMENT, refseq_assembly TEXT, locus TEXT, region INTEGER, bgc_products TEXT, tokenized_sequence TEXT)''')
     
@@ -289,12 +405,13 @@ def database_writer(queue: mp.Queue):
             
         m_type, data = msg
         if m_type == "GENOMIC":
-            genomic_batch.append((data['refseq'], data['taxon'], data['source'], data['strain']))
+            genomic_batch.append((data['refseq'], data['taxon'], data['source'], data['strain'],
+                                  data['assembly_status'], data['assembly_evidence']))
         elif m_type == "REGION":
             region_batch.append((data['refseq'], data['locus'], data['region'], data['bgc_products'], data['tokenized']))
             
         if len(region_batch) >= batch_size:
-            cursor.executemany("INSERT OR IGNORE INTO GenomicMetadata (refseq_assembly, taxon, source, strain) VALUES (?, ?, ?, ?)", genomic_batch)
+            cursor.executemany("INSERT OR IGNORE INTO GenomicMetadata (refseq_assembly, taxon, source, strain, assembly_status, assembly_evidence) VALUES (?, ?, ?, ?, ?, ?)", genomic_batch)
             cursor.executemany("INSERT INTO RegionSequences (refseq_assembly, locus, region, bgc_products, tokenized_sequence) VALUES (?, ?, ?, ?, ?)", region_batch)
             conn.commit()
             genomic_batch.clear()
@@ -302,7 +419,7 @@ def database_writer(queue: mp.Queue):
             
     # Final commit - Separated so genomic data commits even if regions are empty
     if genomic_batch:
-        cursor.executemany("INSERT OR IGNORE INTO GenomicMetadata (refseq_assembly, taxon, source, strain) VALUES (?, ?, ?, ?)", genomic_batch)
+        cursor.executemany("INSERT OR IGNORE INTO GenomicMetadata (refseq_assembly, taxon, source, strain, assembly_status, assembly_evidence) VALUES (?, ?, ?, ?, ?, ?)", genomic_batch)
     if region_batch:
         cursor.executemany("INSERT INTO RegionSequences (refseq_assembly, locus, region, bgc_products, tokenized_sequence) VALUES (?, ?, ?, ?, ?)", region_batch)
     conn.commit()
@@ -377,7 +494,8 @@ def run_finetune():
     cursor.execute('''CREATE TABLE IF NOT EXISTS TokenList
                      (PFAM TEXT PRIMARY KEY, count INTEGER, prevalence INTEGER)''')
     cursor.execute('''CREATE TABLE IF NOT EXISTS GenomicMetadata
-                     (refseq_assembly TEXT PRIMARY KEY, taxon TEXT, source TEXT, strain TEXT)''')
+                     (refseq_assembly TEXT PRIMARY KEY, taxon TEXT, source TEXT, strain TEXT,
+                      assembly_status TEXT, assembly_evidence TEXT)''')
     cursor.execute('''CREATE TABLE IF NOT EXISTS RegionSequences
                      (id INTEGER PRIMARY KEY AUTOINCREMENT, refseq_assembly TEXT, locus TEXT, region INTEGER, bgc_products TEXT, tokenized_sequence TEXT)''')
     cursor.executemany("INSERT INTO TokenList (PFAM, count, prevalence) VALUES (?, ?, ?)", token_data)

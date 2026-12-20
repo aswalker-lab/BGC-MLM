@@ -402,3 +402,132 @@ class BGCMetricLearning(torch.nn.Module):
         x = self.dense_layers(x)
         x = self.output(x)
         return x
+
+
+def _hidden_block(d_model):
+    """ One hidden layer of a prediction head: Linear(d_model, d_model) + ReLU (as the single-task heads). """
+    return [torch.nn.Linear(d_model, d_model), torch.nn.ReLU()]
+
+
+def _stack(d_model, n_hidden, n_outputs):
+    """
+    n_hidden hidden layers followed by the output layer: Linear(d_model, n_outputs).
+    n_hidden = 0 gives the output layer alone.
+    """
+    layers = []
+    for _ in range(n_hidden):
+        layers += _hidden_block(d_model)
+    layers.append(torch.nn.Linear(d_model, n_outputs))
+    return torch.nn.Sequential(*layers)
+
+
+class BGCMultiTask(torch.nn.Module):
+    """
+    Multitask head on the BGC-MLM encoder: one shared trunk, then one prediction head
+    per task (run_multitask.py).
+
+    Architecture:
+        encoder (BGC_MLM) -> masked_mean -> shared hidden layers -> one head per task
+
+    shared_hidden_layers: number of Linear(d_model, d_model) + ReLU layers shared by
+    every task (0 removes the shared part, so the heads sit directly on the pooled
+    encoder output).
+    head_hidden_layers: number of Linear(d_model, d_model) + ReLU layers in each head,
+    followed by that head's output layer (0 makes each head a single linear layer).
+
+    task_specs: list of dicts, in output order, each with
+        name       task name (for logging and metrics)
+        type       "regression", "multilabel" or "multiclass"
+        n_outputs  size of this task's output layer (targets, labels or classes)
+    forward() returns a list of tensors, one per task, in the same order:
+        regression  (batch, n_outputs) standardized predictions (see set_target_scaling)
+        multilabel  (batch, n_outputs) logits, one per label
+        multiclass  (batch, n_outputs) logits, one per class
+
+    Regression targets are standardized as in BGCRegression, per task: target_mean_<k>
+    and target_std_<k> are buffers, saved with the weights but not trained. Set them
+    from the training split with set_target_scaling() before training.
+    """
+    TASK_TYPES = ("regression", "multilabel", "multiclass")
+
+    def __init__(self, bgc_mlm, d_model, task_specs, shared_hidden_layers=1, head_hidden_layers=1, freeze=False):
+        super(BGCMultiTask, self).__init__()
+        if not task_specs:
+            raise ValueError("task_specs is empty: at least one task is required")
+        if shared_hidden_layers < 0 or head_hidden_layers < 0:
+            raise ValueError("shared_hidden_layers and head_hidden_layers must be >= 0, got "
+                             f"{shared_hidden_layers} and {head_hidden_layers}")
+        for spec in task_specs:
+            if spec["type"] not in self.TASK_TYPES:
+                raise ValueError(f"Unknown task type {spec['type']!r} for task {spec['name']!r}; "
+                                 f"expected one of {', '.join(self.TASK_TYPES)}")
+            if spec["n_outputs"] < 1:
+                raise ValueError(f"Task {spec['name']!r} has n_outputs {spec['n_outputs']}, expected >= 1")
+        self.bgc_mlm = bgc_mlm
+        if freeze:
+            for param in bgc_mlm.parameters():
+                param.requires_grad = False
+        self.d_model = d_model
+        self.task_specs = [dict(spec) for spec in task_specs]
+        self.shared_hidden_layers = shared_hidden_layers
+        self.head_hidden_layers = head_hidden_layers
+
+        shared = []
+        for _ in range(shared_hidden_layers):
+            shared += _hidden_block(d_model)
+        # no shared hidden layers: the heads sit on the pooled encoder output
+        self.dense_layers = torch.nn.Sequential(*shared)
+        self.heads = torch.nn.ModuleList(
+            [_stack(d_model, head_hidden_layers, spec["n_outputs"]) for spec in self.task_specs])
+
+        for k, spec in enumerate(self.task_specs):
+            if spec["type"] == "regression":
+                self.register_buffer(f"target_mean_{k}", torch.zeros(spec["n_outputs"]))
+                self.register_buffer(f"target_std_{k}", torch.ones(spec["n_outputs"]))
+
+    def target_scaling(self, task_index):
+        """ (target_mean, target_std) buffers of a regression task, one value per target. """
+        if self.task_specs[task_index]["type"] != "regression":
+            raise ValueError(f"Task {task_index} ({self.task_specs[task_index]['name']!r}) is not a regression "
+                             "task, so it has no target scaling")
+        return (getattr(self, f"target_mean_{task_index}"), getattr(self, f"target_std_{task_index}"))
+
+    @torch.no_grad()
+    def set_target_scaling(self, task_index, train_values):
+        """
+        Per-target mean and standard deviation of train_values (n_bgcs, n_outputs) for
+        regression task task_index, from the TRAINING split only. NaN (missing) values
+        are ignored. A target that is constant, or has no values at all, gets std 1, so
+        it is only shifted. Same rule as BGCRegression.set_target_scaling.
+        """
+        if self.task_specs[task_index]["type"] != "regression":
+            raise ValueError(f"Task {task_index} ({self.task_specs[task_index]['name']!r}) is not a regression task")
+        values = torch.as_tensor(np.asarray(train_values, dtype=np.float64))
+        if values.numel() == 0:  # no training BGC has a value for this task
+            return
+        all_missing = torch.isnan(values).all(dim=0)
+        mean = torch.nanmean(values, dim=0)
+        std = torch.sqrt(torch.nanmean((values - mean) ** 2, dim=0))  # population std, as sklearn StandardScaler
+        std = torch.where(torch.isfinite(std) & (std > 0) & ~all_missing, std, torch.ones_like(std))
+        mean = torch.where(torch.isfinite(mean) & ~all_missing, mean, torch.zeros_like(mean))
+        target_mean, target_std = self.target_scaling(task_index)
+        target_mean.copy_(mean.to(target_mean))
+        target_std.copy_(std.to(target_std))
+
+    def scale(self, task_index, values):
+        """ Original units -> standardized: (y - mean) / std """
+        target_mean, target_std = self.target_scaling(task_index)
+        return (values - target_mean) / target_std
+
+    def unscale(self, task_index, predictions):
+        """ Standardized -> original units: z * std + mean """
+        target_mean, target_std = self.target_scaling(task_index)
+        return predictions * target_std + target_mean
+
+    def encode(self, x):
+        """ Pooled encoder output after the shared hidden layers (the shared representation). """
+        return self.dense_layers(masked_mean(self.bgc_mlm(x), x))
+
+    def forward(self, x):
+        shared = self.encode(x)
+        return [head(shared) for head in self.heads]

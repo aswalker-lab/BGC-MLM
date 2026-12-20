@@ -212,6 +212,124 @@ class BGCRegressionLightningModule(BaseLightningModule):
         return self.model.unscale(self.model.forward(batch["bert_input"]))
 
 
+class BGCMultiTaskLightningModule(BaseLightningModule):
+    """
+    Multitask fine-tuning (run_multitask.py): one loss per task, each computed only on
+    the BGCs of the batch that have a label for that task, then combined into a weighted
+    sum.
+
+    Missing labels: every task carries a mask (1 where a label is present). A task's loss
+    is the mean over the labeled elements of the batch, so a BGC without a label for a
+    task contributes nothing to it; a task with no labels at all in a batch is left out
+    of the total, rather than adding a zero that would shrink the other tasks' gradients.
+    The targets of missing labels are 0, not NaN (see multitask_arrays): a NaN that is
+    masked out afterwards still makes the gradient NaN.
+
+    Per task type:
+        regression  MSE on standardized targets ((y - mean) / std, the training-split
+                    scaling stored in the model), so targets on different scales
+                    contribute comparably, as BGCRegressionLightningModule
+        multilabel  BCEWithLogits, with that task's positive-class weights
+        multiclass  cross entropy over the task's classes, with that task's class weights
+    The total loss is sum(weight_k * loss_k) over the tasks present in the batch, with
+    the weights from the task spec file (1.0 unless set). It is a plain weighted sum, so
+    a task's gradient does not depend on how many other tasks happen to be labeled in
+    the same batch.
+
+    task_specs: list of dicts in output order with keys name, type, n_outputs, weight
+    (the same list given to BGCMultiTask, plus weight).
+    pos_weights: list with one entry per task, a tensor of class weights for the
+    classification tasks (BCEWithLogits pos_weight for multilabel, cross-entropy class
+    weights for multiclass) and None for regression tasks and for any task whose
+    weighting is switched off. Whether a task is weighted comes from the use_pos_weights
+    column of the task file, or from --use_pos_weights when that column is blank.
+    """
+    def __init__(self, model, task_specs, pos_weights=None, **kwargs):
+        super().__init__(model, **kwargs)
+        self.task_specs = [dict(spec) for spec in task_specs]
+        pos_weights = pos_weights or [None] * len(self.task_specs)
+        if len(pos_weights) != len(self.task_specs):
+            raise ValueError(f"{len(pos_weights)} positive-weight entries for {len(self.task_specs)} tasks")
+        # buffers, so Lightning moves them to the accelerator with the model
+        for k, weights in enumerate(pos_weights):
+            if weights is not None:
+                self.register_buffer(f"pos_weights_{k}", torch.as_tensor(weights, dtype=torch.float))
+
+    def _log_if_attached(self, name, value, **kwargs):
+        """ self.log() only works while the module is attached to a trainer (the tests
+        call the loss directly), so logging is skipped otherwise. """
+        if self._trainer is not None:
+            self.log(name, value, **kwargs)
+
+    def task_loss(self, task_index, output, batch):
+        """
+        Loss of one task over the labeled elements of the batch, or None when the batch
+        has no label for it. output: that task's head output (batch, n_outputs).
+        """
+        spec = self.task_specs[task_index]
+        target = batch[f"task{task_index}_target"]
+        mask = batch[f"task{task_index}_mask"]
+        count = mask.sum()
+        if count.item() == 0:  # no BGC in this batch has a label for this task
+            return None
+
+        if spec["type"] == "multiclass":
+            labeled = mask > 0
+            return F.cross_entropy(output[labeled], target[labeled],
+                                   weight=getattr(self, f"pos_weights_{task_index}", None))
+
+        if spec["type"] == "regression":
+            per_element = (output - self.model.scale(task_index, target)) ** 2
+        else:  # multilabel
+            per_element = F.binary_cross_entropy_with_logits(
+                output, target, pos_weight=getattr(self, f"pos_weights_{task_index}", None), reduction="none")
+        return (per_element * mask).sum() / count  # mean over the labeled elements only
+
+    def _loss(self, batch, stage):
+        outputs = self.model.forward(batch["bert_input"])
+        total, present = None, 0
+        for task_index, spec in enumerate(self.task_specs):
+            loss = self.task_loss(task_index, outputs[task_index], batch)
+            if loss is None:
+                continue
+            self._log_if_attached(f"{stage}_loss_{spec['name']}", loss, prog_bar=False)
+            weighted = spec.get("weight", 1.0) * loss
+            total = weighted if total is None else total + weighted
+            present += 1
+        if total is None:
+            # every task is unlabeled for every BGC of this batch; keep the graph valid
+            total = sum(output.sum() for output in outputs) * 0.0
+        self._log_if_attached(f"{stage}_tasks_in_batch", float(present), prog_bar=False)
+        self._log_if_attached(f"{stage}_loss", total, prog_bar=True)
+        return total
+
+    def training_step(self, batch, batch_idx):
+        return self._loss(batch, "train")
+
+    def validation_step(self, batch, batch_idx):
+        return self._loss(batch, "val")
+
+    def predict_step(self, batch, batch_idx):
+        """ Per task: regression in original units, multilabel sigmoid, multiclass softmax. """
+        return multitask_predictions(self.model, batch["bert_input"], self.task_specs)
+
+
+def multitask_predictions(model, bert_input, task_specs):
+    """
+    Head outputs turned into predictions: regression in original units (unscaled),
+    multilabel sigmoid probabilities, multiclass softmax probabilities.
+    """
+    predictions = []
+    for task_index, (spec, output) in enumerate(zip(task_specs, model.forward(bert_input))):
+        if spec["type"] == "regression":
+            predictions.append(model.unscale(task_index, output))
+        elif spec["type"] == "multilabel":
+            predictions.append(torch.sigmoid(output))
+        else:
+            predictions.append(torch.softmax(output, dim=1))
+    return predictions
+
+
 class BGCMetricLightningModule(BaseLightningModule):
     def __init__(self, model, loss_type="correlation", **kwargs):
         super().__init__(model, **kwargs)

@@ -9,7 +9,9 @@ CREATE TABLE GenomicMetadata (
     refseq_assembly TEXT PRIMARY KEY, 
     taxon TEXT, 
     source TEXT, 
-    strain TEXT
+    strain TEXT,
+    assembly_status TEXT,     -- complete | contigs | not_determined
+    assembly_evidence TEXT    -- record counts and signals behind assembly_status
 );
 
 CREATE TABLE RegionSequences (

@@ -78,6 +78,14 @@ Change the paths for INPUT_FILE, OUTPUT_FILE, and VENV_SOURCE to the respective 
 - For the output file give the name and path where you want the new database to be created.
 - For the Venv give the path to the virtual environment created for the project.
 
+#### Removing redundant BGCs
+```console
+python dereplicate_bgcs.py --input <DATABASE> --output <NEW_DATABASE> [--priority complete_first|count_first]
+```
+- BGCs are redundant if their token sequences are identical, or identical when one is reversed. One copy of each is kept.
+- Copies are kept per genome: genomes are ranked, and each keeps only the BGCs not already kept from a higher-ranked genome, so the kept BGCs come from as few genomes as possible. Ranking (`complete_first`, default): complete > not_determined > contigs (`assembly_status`), then more BGCs first, then accession. `count_first` puts the BGC count first.
+- Writes `<NEW_DATABASE>` (kept BGCs with their original ids, GenomicMetadata of the genomes that keep at least one BGC, TokenList copied unchanged), `<NEW_DATABASE>.kept_bgcs.tsv` (`bgc`, `genome_accession`) and `<NEW_DATABASE>.unused_genomes.txt` (genomes with no kept BGC). Requires a database with `assembly_status` (current `bgc_reprocessing.py`).
+
 #### Databases for fine-tuning BGCs (e.g. MIBiG)
 Fine-tuning BGCs must be processed in `finetune` mode, with the pretraining database as reference:
 ```console

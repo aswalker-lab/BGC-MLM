@@ -31,6 +31,7 @@ ARGUMENT_MAP = {
     "fp_file":              {"type": str, "help": "File containing fingerprints for BGC"},
     "regression_file":      {"type": str, "help": "File containing classifications/regression values for BGC"},
     "classification_file":  {"type": str, "help": "File containing classifications for BGCs"},
+    "task_file":            {"type": str, "help": "CSV listing the fine-tuning tasks: columns label_file,task_type (regression, multilabel or multiclass), optionally task_name, weight and use_pos_weights"},
     "comparison_set":       {"type": str, "help": "File with molecule fp links to rank"},
     "output_index":         {"type": int, "help": "Output index"},
     
@@ -59,7 +60,7 @@ ARGUMENT_MAP = {
     "output":               {"help": "Output HTML file", "default": "bgc_visualization.html"},
     "evaluate_only":        {"action": "store_true", "help": "Skip training and run evaluation"},
     "from_scratch":         {"action": "store_true", "help": "Train from scratch instead of loading pretrained"},
-    "use_pos_weights":      {"type": int, "default": 1, "help": "If 0, set all positive-class weights to 1 (original default: 1 = use weights)"},
+    "use_pos_weights":      {"type": int, "default": 1, "help": "If 0, set all positive-class weights to 1 (original default: 1 = use weights). For run_multitask.py this is the default for every classification task, which the use_pos_weights column of the task file can override per task"},
     "write_metrics":        {"type": int, "default": 1, "help": "If 0, do not compute metrics after training"},
     "bgc_list":             {"type": str, "default": None, "help": "Optional file with one BGC ID per line; only these BGCs are used"},
     "lr":                   {"type": float, "default": None,
@@ -68,6 +69,14 @@ ARGUMENT_MAP = {
                                      "(head only), 5e-5 with --freeze 0, 1e-4 with --from_scratch"},
     "warmup_fraction":      {"type": float, "default": 0.06,
                              "help": "Fraction of all training steps used for linear learning-rate warmup (default 0.06)"},
+    "shared_hidden_layers": {"type": int, "default": 1,
+                             "help": "Multitask: hidden layers (Linear + ReLU) shared by every task, between the "
+                                     "encoder and the per-task heads (default 1; 0 removes the shared part so each "
+                                     "head sits directly on the pooled encoder output)"},
+    "head_hidden_layers":   {"type": int, "default": 1,
+                             "help": "Multitask: hidden layers (Linear + ReLU) in each task's prediction head, "
+                                     "before that head's output layer (default 1; 0 makes each head a single "
+                                     "linear layer)"},
     "eval_minimal_output":  {"type": int, "default": 1, "help": "With --evaluate_only: if 1 (default), only append to the summary metrics file(s) (no plots, per-run metrics or prediction CSVs); 0 writes them all"},
     
 }
@@ -298,6 +307,36 @@ SCRIPT_ARGS_MAP = {
         "--lr",
         "--warmup_fraction",
     ],
+    "run_multitask": [
+        "model_name",
+        "unknown_threshold",
+        "max_bgc_length",
+        "d_model",
+        "n_layers",
+        "heads",
+        "dropout",
+        "batch_size",
+        "data_set",             # SQLite database from bgc_reprocessing.py
+        "task_file",            # CSV of label files and their task types
+        "--seed",
+        "--model_output",       # Used for saving (default "multitask")
+        "--freeze",
+        "--epochs",
+        "--use_pos_weights",
+        "--write_metrics",
+        "--train_fraction",
+        "--bgc_list",
+        "--token_list_file",
+        "--num_workers",
+        "--log_freq",
+        "--shared_hidden_layers",
+        "--head_hidden_layers",
+        "--evaluate_only",
+        "--eval_minimal_output",
+        "--from_scratch",
+        "--lr",
+        "--warmup_fraction",
+    ],
     "run_regression": [
         "model_name",
         "unknown_threshold",
@@ -357,7 +396,8 @@ DEFAULT_WARMUP_FRACTION = ARGUMENT_MAP["warmup_fraction"]["default"]
 
 # Per-script defaults that differ from ARGUMENT_MAP
 SCRIPT_DEFAULTS = {
-    "run_regression": {"epochs": 400},  # regressionTask.py trained for 400 epochs
+    "run_regression": {"epochs": 400},
+    "run_multitask": {"epochs": 400},  # regression tasks need the longer schedule of run_regression  # regressionTask.py trained for 400 epochs
     "run_pretraining": {"lr": PRETRAINING_LR},
 }
 
@@ -439,6 +479,9 @@ def parse_args(script_name, args_list=None, debug=False) -> argparse.Namespace:
         parser.error(f"--lr must be > 0, got {args.lr}")
     if hasattr(args, "warmup_fraction") and not 0 <= args.warmup_fraction < 1:
         parser.error(f"--warmup_fraction must be >= 0 and < 1, got {args.warmup_fraction}")
+    for layers_arg in ("shared_hidden_layers", "head_hidden_layers"):
+        if getattr(args, layers_arg, 0) < 0:
+            parser.error(f"--{layers_arg} must be >= 0, got {getattr(args, layers_arg)}")
     return args
 
 
