@@ -1,3 +1,3 @@
-label_file,task_type,task_name,weight,use_pos_weights,head_lr_scale
-train_bacteria_mibig_smiles_descriptors.csv,regression,descriptors,1.0,,1.0
-train_stratefied_mibig_classes.txt,multilabel,mibig_classes,1.0,1,1.0
+label_file,task_type,task_name,weight,use_pos_weights,head_lr_scale,eval_metrics
+train_bacteria_mibig_smiles_descriptors.csv,regression,descriptors,1.0,,1.0,
+train_stratefied_mibig_classes.txt,multilabel,mibig_classes,1.0,1,1.0,both

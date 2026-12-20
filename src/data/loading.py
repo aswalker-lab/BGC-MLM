@@ -427,6 +427,36 @@ def _parse_head_lr_scale(value, spec_file_path, line_number):
     return scale
 
 
+# Accepted in the eval_metrics column of the task spec file, mapped to the stored value
+EVAL_METRICS_VALUES = {
+    "per_class": "per_class", "per-class": "per_class", "class": "per_class",
+    "classes": "per_class", "by_class": "per_class", "individual": "per_class",
+    "averaged": "averaged", "average": "averaged", "avg": "averaged", "overall": "averaged",
+    "both": "both", "all": "both",
+}
+
+
+def _parse_eval_metrics(value, spec_file_path, line_number, task_type, task_name):
+    """
+    The eval_metrics column of one task: how --evaluate_only reports a classification
+    task, "per_class" (default), "averaged" or "both". Regression tasks have no classes
+    to average over, so a value there is ignored with a warning.
+    """
+    if value == "":
+        return "per_class"
+    key = value.strip().lower().replace(" ", "_")
+    if key not in EVAL_METRICS_VALUES:
+        raise ValueError(f"{spec_file_path} line {line_number}: eval_metrics {value!r} is not one of "
+                         f"per_class, averaged, both (also accepted: "
+                         f"{', '.join(sorted(EVAL_METRICS_VALUES))})")
+    parsed = EVAL_METRICS_VALUES[key]
+    if task_type == "regression":
+        print(f"Warning: {spec_file_path} line {line_number}: eval_metrics is set on the regression task "
+              f"{task_name!r}, where it does nothing; it only applies to multilabel and multiclass tasks.")
+        return "per_class"
+    return parsed
+
+
 def parse_multitask_spec(spec_file_path):
     """
     Parses the task spec CSV of run_multitask.py: one row per task, pointing at a label
@@ -455,22 +485,32 @@ def parse_multitask_spec(spec_file_path):
                     normalizes by the gradient size, so scaling a task's loss leaves the
                     speed of its own head roughly unchanged and only shifts that task's
                     pull on the shared trunk.
+        eval_metrics  how --evaluate_only reports a classification task:
+                    per_class (default) one row per label or class, as now
+                    averaged     micro- and macro-averaged metrics over the task's
+                                 classes, the same set run_classification.py writes
+                    both         both of the above
+                    Ignored (with a warning) on a regression task, which has no classes
+                    to average over. It does not affect the metrics written at the end of
+                    a training run, which stay per-class.
     Column aliases: file/path/labels for label_file, type/task for task_type,
     name for task_name, loss_weight for weight, class_weights/use_class_weights/
     pos_weights for use_pos_weights, lr_scale/head_lr/head_learning_rate_scale for
-    head_lr_scale.
+    head_lr_scale, metrics/metric_mode/eval_metric_mode for eval_metrics.
 
     Returns:
         tasks (list): one dict per task with keys label_file, task_type, task_name,
                       weight, use_pos_weights (True, False or None for "follow the
-                      command line"), head_lr_scale
+                      command line"), head_lr_scale, eval_metrics
     """
     aliases = {"file": "label_file", "path": "label_file", "labels": "label_file",
                "type": "task_type", "task": "task_type", "name": "task_name",
                "loss_weight": "weight", "class_weights": "use_pos_weights",
                "use_class_weights": "use_pos_weights", "pos_weights": "use_pos_weights",
                "class_weighting": "use_pos_weights", "lr_scale": "head_lr_scale",
-               "head_lr": "head_lr_scale", "head_learning_rate_scale": "head_lr_scale"}
+               "head_lr": "head_lr_scale", "head_learning_rate_scale": "head_lr_scale",
+               "metrics": "eval_metrics", "metric_mode": "eval_metrics",
+               "eval_metric_mode": "eval_metrics"}
     if not os.path.isfile(spec_file_path):
         raise FileNotFoundError(f"Task spec file not found: {spec_file_path}")
     spec_dir = os.path.dirname(os.path.abspath(spec_file_path))
@@ -514,10 +554,13 @@ def parse_multitask_spec(spec_file_path):
                 values.get("use_pos_weights", ""), spec_file_path, line_number, task_type, task_name)
             head_lr_scale = _parse_head_lr_scale(
                 values.get("head_lr_scale", ""), spec_file_path, line_number)
+            eval_metrics = _parse_eval_metrics(
+                values.get("eval_metrics", ""), spec_file_path, line_number, task_type, task_name)
             tasks.append({"label_file": label_file, "task_type": task_type,
                           "task_name": task_name, "weight": weight,
                           "use_pos_weights": use_pos_weights,
-                          "head_lr_scale": head_lr_scale})
+                          "head_lr_scale": head_lr_scale,
+                          "eval_metrics": eval_metrics})
 
     if not tasks:
         raise ValueError(f"{spec_file_path} lists no tasks")

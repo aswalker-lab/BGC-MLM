@@ -43,11 +43,12 @@ import pytorch_lightning as pl
 from torch.utils.data import DataLoader, random_split
 from sklearn.metrics import (
     accuracy_score, balanced_accuracy_score, precision_score, recall_score, roc_auc_score,
-    average_precision_score, f1_score, jaccard_score, hamming_loss
+    average_precision_score
 )
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from src.utils import arg_parse
+from src.utils.classification_metrics import OVERALL_COLUMNS, overall_metrics, fmt_metric
 from src.data.loading import parse_classification_file, load_labeled_token_id_matrix
 from src.data.wrappers import BGCClassificationTokenIdDataset, batch_padding_collate
 from src.models.architecture import BGCMultiLabelClassifier, check_layernorm_keys
@@ -132,9 +133,8 @@ def _summary_prefix(data_set, classification_file):
     return stem(data_set) + "_" + stem(classification_file)
 
 
-def _fmt(value):
-    """ Metric value for a summary line; None (metric not defined) is left empty. """
-    return "" if value is None else str(value)
+# Metric value for a summary line; None (metric not defined) is left empty
+_fmt = fmt_metric
 
 
 def _append_line(path, header, line):
@@ -157,48 +157,8 @@ def append_class_summary(rows, model_name, data_set, classification_file):
     print(f"Per-class summary appended to {path}")
 
 
-OVERALL_COLUMNS = ["f1_micro", "prec_micro", "recall_micro", "f1_macro", "prec_macro", "recall_macro",
-                   "f1_samples", "prec_samples", "recall_samples", "jaccard_micro", "jaccard_macro",
-                   "jaccard_sample", "hloss", "ap_micro", "ap_macro", "auroc_micro", "auroc_macro"]
-
-
-def overall_metrics(true_y, predicted_y):
-    """
-    Multilabel metrics over all classes, as classificationTaskTestOverallMetrics.py.
-    true_y: 0/1 array (n_bgcs, n_classes); predicted_y: probabilities, same shape.
-    """
-    true_y = np.asarray(true_y).astype(int)
-    predicted_y_class = predicted_y > 0.5
-    m = {
-        "f1_micro": f1_score(true_y, predicted_y_class, average="micro"),
-        "prec_micro": precision_score(true_y, predicted_y_class, average="micro"),
-        "recall_micro": recall_score(true_y, predicted_y_class, average="micro"),
-        "f1_macro": f1_score(true_y, predicted_y_class, average="macro"),
-        "prec_macro": precision_score(true_y, predicted_y_class, average="macro"),
-        "recall_macro": recall_score(true_y, predicted_y_class, average="macro"),
-        "f1_samples": f1_score(true_y, predicted_y_class, average="samples"),
-        "prec_samples": precision_score(true_y, predicted_y_class, average="samples", zero_division=0),
-        "recall_samples": recall_score(true_y, predicted_y_class, average="samples", zero_division=0),
-        "jaccard_micro": jaccard_score(true_y, predicted_y_class, average="micro"),
-        "jaccard_macro": jaccard_score(true_y, predicted_y_class, average="macro"),
-        "jaccard_sample": jaccard_score(true_y, predicted_y_class, average="samples"),
-        "hloss": hamming_loss(true_y, predicted_y_class),
-        # From the probabilities (the original used the 0/1 predictions, so these values
-        # differ from classificationTaskTestOverallMetrics.py results)
-        "ap_micro": average_precision_score(true_y, predicted_y, average="micro"),
-        "ap_macro": average_precision_score(true_y, predicted_y, average="macro"),
-    }
-    # AUROC only over classes with both positive and negative BGCs, as the original
-    valid = [j for j in range(true_y.shape[1]) if np.any(true_y[:, j] == 1) and np.any(true_y[:, j] == 0)]
-    if valid:
-        m["auroc_micro"] = roc_auc_score(true_y[:, valid], predicted_y[:, valid], average="micro")
-        m["auroc_macro"] = roc_auc_score(true_y[:, valid], predicted_y[:, valid], average="macro")
-    else:  # the original raised ValueError here
-        print("WARNING: no class has both positive and negative BGCs; AUROC not defined, left empty")
-        m["auroc_micro"] = m["auroc_macro"] = None
-    for k in OVERALL_COLUMNS:
-        print(k + ": " + _fmt(m[k]))
-    return m
+# OVERALL_COLUMNS and overall_metrics now live in src/utils/classification_metrics.py, so
+# run_multitask.py reports the same averaged metrics (imported above).
 
 
 def append_overall_summary(metrics, model_name, data_set, classification_file):

@@ -29,7 +29,7 @@ Usage (from the repository root):
         [--evaluate_only [--eval_minimal_output 1]] [--from_scratch --freeze 0]
 
 TASK_FILE: CSV with a header, one row per task:
-    label_file,task_type[,task_name,weight,use_pos_weights,head_lr_scale]
+    label_file,task_type[,task_name,weight,use_pos_weights,head_lr_scale,eval_metrics]
     label_file  path to that task's label CSV (relative paths are also looked for next
                 to the task file)
     task_type   regression, multilabel or multiclass
@@ -45,6 +45,12 @@ TASK_FILE: CSV with a header, one row per task:
                 validation loss later: use it on a task that starts overfitting well
                 before the others, to even out when the tasks peak. The shared trunk and
                 the encoder are not affected, so the other tasks keep their own speed.
+    eval_metrics  how --evaluate_only reports a classification task: per_class (default,
+                one row per label or class), averaged (micro- and macro-averaged over the
+                task's classes, the same metrics run_classification.py writes for a whole
+                label set) or both. Ignored with a warning on a regression task. It does
+                not change the metrics written at the end of a training run, which stay
+                per-class.
 
 Each label file is a CSV with the header "bgc_id,<output1>,<output2>,..." as the
 single-task scripts, matched to database rows by locus/region (see
@@ -70,7 +76,10 @@ Outputs:
     <PRETRAINED_MODEL>_<model_output>_metrics.csv     per-task, per-output metrics
 Outputs (--evaluate_only, PRETRAINED_MODEL = a trained multitask model):
     <DATABASE>_<TASK_FILE>_multitask.txt              one line per task output, appended
-                                                      across models
+                                                      across models. A task with
+                                                      eval_metrics averaged/both also has
+                                                      rows with output "averaged", one
+                                                      per averaged metric.
     With --eval_minimal_output 0 also <PRETRAINED_MODEL>_<DATABASE>_metrics.csv and
     <PRETRAINED_MODEL>_<DATABASE>_predictions.csv.
 """
@@ -93,6 +102,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 from src.utils import arg_parse
 from src.data.loading import (
     parse_multitask_spec, load_multitask_labels, multitask_arrays, load_labeled_token_id_matrix)
+from src.utils.classification_metrics import OVERALL_COLUMNS, overall_metrics, one_hot
 from src.data.wrappers import BGCMultiTaskTokenIdDataset, batch_padding_collate
 from src.models.architecture import BGCMultiTask, check_layernorm_keys
 from src.models.wrappers import create_mlm_model
@@ -254,19 +264,79 @@ def multiclass_metrics(task, output_names, split, predicted, target, mask):
     return rows
 
 
+def averaged_metrics(task, output_names, split, predicted, target, mask):
+    """
+    Micro- and macro-averaged metrics over all of a classification task's classes: the
+    set run_classification.py writes for a whole label set (src/utils/classification_
+    metrics.OVERALL_COLUMNS), so the two scripts report the same numbers. Written as rows
+    with output "averaged", beside the per-class rows the other functions produce.
+
+    Missing labels: these averages are computed over a complete true/predicted matrix,
+    which the per-label masks of a multilabel task do not give. Only the BGCs labeled for
+    EVERY label of the task are used, and how many were dropped is printed; a multiclass
+    task has one label per BGC, so every labeled BGC is used.
+
+    multilabel: each label is called positive at probability > 0.5, as run_classification.
+    multiclass: each BGC's predicted class is its argmax, so exactly one class is
+        predicted per BGC (a 0.5 threshold could give a BGC none or several). The
+        micro-averaged precision, recall and F1 of a single-label problem all equal the
+        accuracy, and jaccard_sample/hloss follow from it; they are kept so the column
+        set matches run_classification.py.
+    """
+    if task["task_type"] == "multiclass":
+        labeled = mask > 0
+        n = int(labeled.sum())
+        print(f"  {task['task_name']} ({split}) averaged over {len(output_names)} classes: n={n}")
+        if n == 0:
+            print("    no labeled BGCs in this split")
+            return []
+        true_y = one_hot(target[labeled].astype(int), len(output_names))
+        probabilities = predicted[labeled]
+        predicted_labels = one_hot(probabilities.argmax(axis=1), len(output_names))
+    else:  # multilabel
+        complete = (mask > 0).all(axis=1)
+        n = int(complete.sum())
+        dropped = int(len(complete) - n)
+        print(f"  {task['task_name']} ({split}) averaged over {len(output_names)} labels: n={n}")
+        if dropped:
+            print(f"    {dropped} BGCs left out: averaged metrics need a BGC labeled for every label")
+        if n == 0:
+            print("    no BGC in this split has a label for every label of the task")
+            return []
+        true_y = target[complete].astype(int)
+        probabilities = predicted[complete]
+        predicted_labels = None  # overall_metrics thresholds at 0.5, as run_classification.py
+    values = overall_metrics(true_y, probabilities, predicted_labels=predicted_labels,
+                             print_values=True, print_prefix="    ")
+    return [_row(task, "averaged", split, n, metric, values[metric]) for metric in OVERALL_COLUMNS]
+
+
 METRIC_FUNCTIONS = {"regression": regression_metrics, "multilabel": multilabel_metrics,
                     "multiclass": multiclass_metrics}
 
 
-def task_metrics(tasks, task_labels, splits):
-    """ splits: list of (split name, per-task dicts from predict()). """
+def task_metrics(tasks, task_labels, splits, use_eval_metrics=False):
+    """
+    splits: list of (split name, per-task dicts from predict()).
+    use_eval_metrics: follow each task's eval_metrics column (per_class, averaged or
+    both). Only --evaluate_only passes True; the metrics written at the end of a training
+    run stay per-class whatever the column says.
+    """
     rows = []
     for split, per_task in splits:
         print(f"--- {split} metrics")
         for task, labels, predicted in zip(tasks, task_labels, per_task):
-            rows += METRIC_FUNCTIONS[task["task_type"]](
-                task, labels["output_names"], split, predicted["predicted"], predicted["target"],
-                predicted["mask"])
+            mode = task["eval_metrics"] if use_eval_metrics else "per_class"
+            if task["task_type"] == "regression":
+                mode = "per_class"  # nothing to average over
+            if mode in ("per_class", "both"):
+                rows += METRIC_FUNCTIONS[task["task_type"]](
+                    task, labels["output_names"], split, predicted["predicted"], predicted["target"],
+                    predicted["mask"])
+            if mode in ("averaged", "both"):
+                rows += averaged_metrics(
+                    task, labels["output_names"], split, predicted["predicted"], predicted["target"],
+                    predicted["mask"])
     return rows
 
 
@@ -376,6 +446,8 @@ def describe_tasks(tasks, task_labels, task_arrays, bgc_names, use_pos_weights=1
             weighting = (f", class weighting {'on' if use_pos_weights_for(task, use_pos_weights) else 'off'} "
                          f"({source})")
         head_lr = "" if task["head_lr_scale"] == 1.0 else f", head lr scale {task['head_lr_scale']:g}"
+        if task["task_type"] != "regression" and task["eval_metrics"] != "per_class":
+            weighting += f", --evaluate_only metrics: {task['eval_metrics']}"
         print(f"  {task['task_name']}: {task['task_type']}, {len(labels['output_names'])} outputs, "
               f"{labeled} BGCs labeled, {missing} missing, loss weight {task['weight']:g}"
               f"{head_lr}{weighting}")
@@ -476,7 +548,8 @@ def main(argv=None):
         check_layernorm_keys(state_dict, args.model_name)
         model.load_state_dict(state_dict)
         predictions = predict(model, dataset, task_specs, args.batch_size, device)
-        rows = task_metrics(tasks, task_labels, [("test", predictions)])
+        # the eval_metrics column of the task file applies here only
+        rows = task_metrics(tasks, task_labels, [("test", predictions)], use_eval_metrics=True)
         append_test_summary(rows, args.model_name, args.data_set, args.task_file)
         if not args.eval_minimal_output:
             write_metrics_file(rows, output_path + "_metrics.csv")

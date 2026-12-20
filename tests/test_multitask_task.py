@@ -679,3 +679,143 @@ def test_restore_without_a_best_epoch_keeps_the_last_weights(encoder, multitask_
     callback = BestEpochCallback(_FakeLossHistory())
     assert callback.restore(pl_module.model) is False
     assert "last epoch" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# eval_metrics column: per-class or averaged metrics under --evaluate_only
+# ---------------------------------------------------------------------------
+
+def test_eval_metrics_defaults_to_per_class(label_files):
+    """ The column is absent from the fixture's spec file. """
+    assert [t["eval_metrics"] for t in parse_multitask_spec(label_files["spec"])] == ["per_class"] * 3
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("per_class", "per_class"), ("by_class", "per_class"), ("individual", "per_class"),
+    ("averaged", "averaged"), ("average", "averaged"), ("AVG", "averaged"), ("overall", "averaged"),
+    ("both", "both"), ("all", "both"), ("", "per_class")])
+def test_eval_metrics_accepted_values(tmp_path, label_files, value, expected):
+    spec = tmp_path / f"em{value or 'blank'}.csv"
+    with open(spec, "w", newline="") as f:
+        csv.writer(f).writerows([["label_file", "task_type", "eval_metrics"],
+                                 [label_files["multilabel"], "multilabel", value]])
+    assert parse_multitask_spec(str(spec))[0]["eval_metrics"] == expected
+
+
+def test_eval_metrics_column_alias(tmp_path, label_files):
+    spec = tmp_path / "emalias.csv"
+    with open(spec, "w", newline="") as f:
+        csv.writer(f).writerows([["label_file", "task_type", "metrics"],
+                                 [label_files["multiclass"], "multiclass", "averaged"]])
+    assert parse_multitask_spec(str(spec))[0]["eval_metrics"] == "averaged"
+
+
+def test_eval_metrics_rejects_other_values(tmp_path, label_files):
+    spec = tmp_path / "embad.csv"
+    with open(spec, "w", newline="") as f:
+        csv.writer(f).writerows([["label_file", "task_type", "eval_metrics"],
+                                 [label_files["multilabel"], "multilabel", "micro"]])
+    with pytest.raises(ValueError, match="eval_metrics"):
+        parse_multitask_spec(str(spec))
+
+
+def test_eval_metrics_on_regression_warns_and_is_ignored(tmp_path, label_files, capsys):
+    spec = tmp_path / "emreg.csv"
+    with open(spec, "w", newline="") as f:
+        csv.writer(f).writerows([["label_file", "task_type", "eval_metrics"],
+                                 [label_files["regression"], "regression", "averaged"]])
+    task = parse_multitask_spec(str(spec))[0]
+    assert task["eval_metrics"] == "per_class"
+    assert "does nothing" in capsys.readouterr().out
+
+
+def _predicted(target, mask, predicted):
+    return {"target": np.asarray(target), "mask": np.asarray(mask), "predicted": np.asarray(predicted)}
+
+
+@pytest.fixture
+def averaged_inputs(multitask_setup):
+    """ A multilabel and a multiclass task with predictions, for the averaged metrics. """
+    tasks = [dict(task) for task in multitask_setup["tasks"]]
+    labels = multitask_setup["task_labels"]
+    multilabel = _predicted(
+        [[1, 0, 1], [0, 1, 0], [1, 0, 1], [0, 0, 1], [1, 1, 0]],
+        [[1, 1, 1], [1, 1, 1], [1, 0, 1], [1, 1, 1], [1, 1, 1]],   # bgc_003 missing label b
+        [[0.9, 0.2, 0.8], [0.1, 0.7, 0.3], [0.8, 0.4, 0.6], [0.2, 0.3, 0.9], [0.7, 0.6, 0.4]])
+    multiclass = _predicted(
+        [0, 1, 2, 0, 0], [1, 1, 1, 0, 1],                          # bgc_004 unlabeled
+        [[0.7, 0.2, 0.1], [0.2, 0.6, 0.2], [0.1, 0.2, 0.7], [0.4, 0.4, 0.2], [0.5, 0.3, 0.2]])
+    return {"tasks": tasks, "labels": labels, "multilabel": multilabel, "multiclass": multiclass}
+
+
+def test_averaged_metrics_reports_the_run_classification_columns(averaged_inputs):
+    from run_multitask import averaged_metrics
+    from src.utils.classification_metrics import OVERALL_COLUMNS
+    task, data = averaged_inputs["tasks"][1], averaged_inputs["multilabel"]
+    rows = averaged_metrics(task, averaged_inputs["labels"][1]["output_names"], "test",
+                            data["predicted"], data["target"], data["mask"])
+    assert [row["metric"] for row in rows] == OVERALL_COLUMNS
+    assert {row["output"] for row in rows} == {"averaged"}
+    assert {row["split"] for row in rows} == {"test"}
+
+
+def test_averaged_multilabel_uses_only_fully_labeled_bgcs(averaged_inputs):
+    """ bgc_003 has no label for 'b', so it is left out of the averages. """
+    from run_multitask import averaged_metrics
+    from src.utils.classification_metrics import overall_metrics
+    task, data = averaged_inputs["tasks"][1], averaged_inputs["multilabel"]
+    rows = averaged_metrics(task, averaged_inputs["labels"][1]["output_names"], "test",
+                            data["predicted"], data["target"], data["mask"])
+    assert {row["n"] for row in rows} == {4}  # 5 BGCs, one incomplete
+    complete = [0, 1, 3, 4]
+    expected = overall_metrics(data["target"][complete].astype(int), data["predicted"][complete],
+                               print_values=False)
+    by_metric = {row["metric"]: row["value"] for row in rows}
+    for metric, value in expected.items():
+        assert by_metric[metric] == pytest.approx(value) if value is not None else by_metric[metric] is None
+
+
+def test_averaged_multiclass_predicts_one_class_per_bgc(averaged_inputs):
+    """
+    The multiclass averages come from the argmax, not a 0.5 threshold, so every labeled
+    BGC has exactly one predicted class; micro-averaged recall is then the accuracy.
+    """
+    from run_multitask import averaged_metrics
+    task, data = averaged_inputs["tasks"][2], averaged_inputs["multiclass"]
+    rows = averaged_metrics(task, averaged_inputs["labels"][2]["output_names"], "test",
+                            data["predicted"], data["target"], data["mask"])
+    by_metric = {row["metric"]: row["value"] for row in rows}
+    assert {row["n"] for row in rows} == {4}          # bgc_004 is unlabeled
+    # labeled BGCs 0,1,2,4 have classes 0,1,2,0 and argmax 0,1,2,0: all four correct
+    assert by_metric["recall_micro"] == pytest.approx(1.0)
+    assert by_metric["f1_micro"] == pytest.approx(1.0)
+
+
+def test_averaged_metrics_empty_when_no_bgc_is_labeled(averaged_inputs):
+    from run_multitask import averaged_metrics
+    task, data = averaged_inputs["tasks"][2], averaged_inputs["multiclass"]
+    assert averaged_metrics(task, averaged_inputs["labels"][2]["output_names"], "test",
+                            data["predicted"], data["target"], np.zeros(5, dtype=int)) == []
+
+
+def test_task_metrics_follows_eval_metrics_only_when_asked(averaged_inputs, multitask_setup):
+    """
+    The column applies with use_eval_metrics=True (--evaluate_only) and is ignored
+    otherwise, so a training run keeps writing per-class rows.
+    """
+    from run_multitask import task_metrics
+    tasks = [dict(task) for task in averaged_inputs["tasks"]]
+    tasks[1]["eval_metrics"] = "averaged"
+    tasks[2]["eval_metrics"] = "both"
+    regression = _predicted(np.zeros((5, 2)), np.ones((5, 2)), np.zeros((5, 2)))
+    split = ("test", [regression, averaged_inputs["multilabel"], averaged_inputs["multiclass"]])
+
+    outputs = lambda rows, name: {row["output"] for row in rows if row["task"] == name}
+    as_evaluated = task_metrics(tasks, averaged_inputs["labels"], [split], use_eval_metrics=True)
+    assert outputs(as_evaluated, "classes") == {"averaged"}          # averaged: no per-label rows
+    assert "averaged" in outputs(as_evaluated, "product")            # both: averaged and per-class
+    assert outputs(as_evaluated, "product") - {"averaged"}
+
+    as_trained = task_metrics(tasks, averaged_inputs["labels"], [split])
+    assert "averaged" not in outputs(as_trained, "classes")
+    assert "averaged" not in outputs(as_trained, "product")
