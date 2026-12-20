@@ -23,13 +23,13 @@ Usage (from the repository root):
     python scripts/run_multitask.py <PRETRAINED_MODEL> <UNKNOWN_THRESHOLD> <MAX_BGC_LENGTH> \
         <D_MODEL> <N_LAYERS> <HEADS> <DROPOUT> <BATCH_SIZE> <DATABASE_FILE> <TASK_FILE> \
         [--seed 0] [--model_output multitask] [--freeze 1] [--epochs 400] \
-        [--shared_hidden_layers 1] [--head_hidden_layers 1] [--use_pos_weights 1] \
+        [--shared_hidden_layers 1] [--head_hidden_layers 1] [--use_pos_weights 1] [--save_best 1] \
         [--write_metrics 1] [--train_fraction 0.9] [--bgc_list FILE] [--token_list_file FILE] \
         [--num_workers N] [--log_freq 100] [--lr LR] [--warmup_fraction 0.06] \
         [--evaluate_only [--eval_minimal_output 1]] [--from_scratch --freeze 0]
 
 TASK_FILE: CSV with a header, one row per task:
-    label_file,task_type[,task_name,weight,use_pos_weights]
+    label_file,task_type[,task_name,weight,use_pos_weights,head_lr_scale]
     label_file  path to that task's label CSV (relative paths are also looked for next
                 to the task file)
     task_type   regression, multilabel or multiclass
@@ -40,6 +40,11 @@ TASK_FILE: CSV with a header, one row per task:
                 or the column left out, follows --use_pos_weights, so the command line
                 sets the default and the column overrides it for one task. Ignored (with
                 a warning) on a regression task.
+    head_lr_scale  multiplier on the learning rate of this task's head only (default
+                1.0). Below 1 that head learns more slowly and so reaches its best
+                validation loss later: use it on a task that starts overfitting well
+                before the others, to even out when the tasks peak. The shared trunk and
+                the encoder are not affected, so the other tasks keep their own speed.
 
 Each label file is a CSV with the header "bgc_id,<output1>,<output2>,..." as the
 single-task scripts, matched to database rows by locus/region (see
@@ -92,8 +97,8 @@ from src.data.wrappers import BGCMultiTaskTokenIdDataset, batch_padding_collate
 from src.models.architecture import BGCMultiTask, check_layernorm_keys
 from src.models.wrappers import create_mlm_model
 from src.training.trainer import (
-    BGCMultiTaskLightningModule, multitask_predictions, LossHistoryCallback, default_num_workers,
-    single_process_plugins)
+    BGCMultiTaskLightningModule, multitask_predictions, LossHistoryCallback, BestEpochCallback,
+    default_num_workers, single_process_plugins)
 
 
 def load_token_list(path):
@@ -370,8 +375,10 @@ def describe_tasks(tasks, task_labels, task_arrays, bgc_names, use_pos_weights=1
             source = "task file" if task["use_pos_weights"] is not None else "--use_pos_weights"
             weighting = (f", class weighting {'on' if use_pos_weights_for(task, use_pos_weights) else 'off'} "
                          f"({source})")
+        head_lr = "" if task["head_lr_scale"] == 1.0 else f", head lr scale {task['head_lr_scale']:g}"
         print(f"  {task['task_name']}: {task['task_type']}, {len(labels['output_names'])} outputs, "
-              f"{labeled} BGCs labeled, {missing} missing, loss weight {task['weight']:g}{weighting}")
+              f"{labeled} BGCs labeled, {missing} missing, loss weight {task['weight']:g}"
+              f"{head_lr}{weighting}")
 
 
 def main(argv=None):
@@ -449,7 +456,8 @@ def main(argv=None):
                              "remove it from the task file or check its bgc_id values.")
 
     task_specs = [{"name": task["task_name"], "type": task["task_type"],
-                   "n_outputs": len(labels["output_names"]), "weight": task["weight"]}
+                   "n_outputs": len(labels["output_names"]), "weight": task["weight"],
+                   "head_lr_scale": task["head_lr_scale"]}
                   for task, labels in zip(tasks, task_labels)]
     dataset = BGCMultiTaskTokenIdDataset(
         padded_bgcs, token_list, [targets for targets, _, _ in task_arrays],
@@ -512,23 +520,30 @@ def main(argv=None):
     loss_history = LossHistoryCallback(write_fn=None, log_freq=args.log_freq)
     task_names = [spec["name"] for spec in task_specs]
     loss_file_writer = PeriodicLossFileCallback(loss_history, task_names, write_epochs=(10, 20))
+    # after loss_history in the callbacks list: it reads that epoch's recorded validation loss
+    best_epoch = BestEpochCallback(loss_history) if args.save_best else None
+    callbacks = [loss_history, loss_file_writer] + ([best_epoch] if best_epoch else [])
     trainer = pl.Trainer(
         max_epochs=args.epochs,
         accelerator="auto",
         devices=1,
         enable_checkpointing=True,
         default_root_dir=os.getcwd(),
-        callbacks=[loss_history, loss_file_writer],
+        callbacks=callbacks,
         plugins=single_process_plugins(),  # ignore Slurm --ntasks (single process)
         enable_progress_bar=False  # LossHistoryCallback prints every log_freq batches instead
     )
     print(f"DataLoader workers: {num_workers}")
     print(f"Peak learning rate: {arg_parse.finetune_lr(args):g}"
           + ("" if args.lr is not None else " (default for this --freeze/--from_scratch setting)"))
-    print("Starting Training with PyTorch Lightning...")
+    print("Starting Training with PyTorch Lightning..."
+          + ("" if best_epoch else " (--save_best 0: the last epoch's weights are kept)"))
     trainer.fit(pl_module, train_loader, val_loader)
     write_loss_file(loss_history.train_loss_list, loss_history.val_loss_list, task_names,
                     pl_module.task_loss_history)
+    # the saved model, and the metrics below, use the restored weights
+    if best_epoch:
+        best_epoch.restore(model)
 
     if args.write_metrics == 0:
         torch.save(model.state_dict(), output_path)

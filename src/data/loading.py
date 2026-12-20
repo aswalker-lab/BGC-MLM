@@ -409,6 +409,24 @@ def _parse_use_pos_weights(value, spec_file_path, line_number, task_type, task_n
     return parsed
 
 
+def _parse_head_lr_scale(value, spec_file_path, line_number):
+    """
+    The head_lr_scale column of one task: a multiplier on the learning rate of that
+    task's head only (1.0 when blank or the column is left out). Below 1 trains the head
+    more slowly, which delays the epoch at which it starts overfitting.
+    """
+    if value == "":
+        return 1.0
+    try:
+        scale = float(value)
+    except ValueError:
+        raise ValueError(f"{spec_file_path} line {line_number}: head_lr_scale {value!r} is not a number")
+    if not scale > 0:
+        raise ValueError(f"{spec_file_path} line {line_number}: head_lr_scale must be > 0, got {scale} "
+                         "(0 would freeze the head; drop the task instead)")
+    return scale
+
+
 def parse_multitask_spec(spec_file_path):
     """
     Parses the task spec CSV of run_multitask.py: one row per task, pointing at a label
@@ -428,20 +446,31 @@ def parse_multitask_spec(spec_file_path):
                     the command line sets the default and this column overrides it per
                     task. Only used by multilabel and multiclass tasks; a value on a
                     regression task is ignored with a warning.
+        head_lr_scale  multiplier on the learning rate of this task's head, 1.0 by
+                    default. Below 1 the head learns more slowly, so it reaches its best
+                    validation loss later; use it on a task that starts overfitting well
+                    before the others. It applies to that head's own layers only, never
+                    to the shared trunk or the encoder, so it does not slow the other
+                    tasks down. A task's loss weight is a poor substitute: AdamW
+                    normalizes by the gradient size, so scaling a task's loss leaves the
+                    speed of its own head roughly unchanged and only shifts that task's
+                    pull on the shared trunk.
     Column aliases: file/path/labels for label_file, type/task for task_type,
     name for task_name, loss_weight for weight, class_weights/use_class_weights/
-    pos_weights for use_pos_weights.
+    pos_weights for use_pos_weights, lr_scale/head_lr/head_learning_rate_scale for
+    head_lr_scale.
 
     Returns:
         tasks (list): one dict per task with keys label_file, task_type, task_name,
                       weight, use_pos_weights (True, False or None for "follow the
-                      command line")
+                      command line"), head_lr_scale
     """
     aliases = {"file": "label_file", "path": "label_file", "labels": "label_file",
                "type": "task_type", "task": "task_type", "name": "task_name",
                "loss_weight": "weight", "class_weights": "use_pos_weights",
                "use_class_weights": "use_pos_weights", "pos_weights": "use_pos_weights",
-               "class_weighting": "use_pos_weights"}
+               "class_weighting": "use_pos_weights", "lr_scale": "head_lr_scale",
+               "head_lr": "head_lr_scale", "head_learning_rate_scale": "head_lr_scale"}
     if not os.path.isfile(spec_file_path):
         raise FileNotFoundError(f"Task spec file not found: {spec_file_path}")
     spec_dir = os.path.dirname(os.path.abspath(spec_file_path))
@@ -483,9 +512,12 @@ def parse_multitask_spec(spec_file_path):
             task_name = values.get("task_name", "") or os.path.splitext(os.path.basename(label_file))[0]
             use_pos_weights = _parse_use_pos_weights(
                 values.get("use_pos_weights", ""), spec_file_path, line_number, task_type, task_name)
+            head_lr_scale = _parse_head_lr_scale(
+                values.get("head_lr_scale", ""), spec_file_path, line_number)
             tasks.append({"label_file": label_file, "task_type": task_type,
                           "task_name": task_name, "weight": weight,
-                          "use_pos_weights": use_pos_weights})
+                          "use_pos_weights": use_pos_weights,
+                          "head_lr_scale": head_lr_scale})
 
     if not tasks:
         raise ValueError(f"{spec_file_path} lists no tasks")

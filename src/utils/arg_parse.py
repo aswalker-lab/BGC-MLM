@@ -77,6 +77,11 @@ ARGUMENT_MAP = {
                              "help": "Multitask: hidden layers (Linear + ReLU) in each task's prediction head, "
                                      "before that head's output layer (default 1; 0 makes each head a single "
                                      "linear layer)"},
+    "save_best":            {"type": int, "default": 1,
+                             "help": "Multitask: if 1 (default), end training on the weights from the epoch with "
+                                     "the lowest total validation loss instead of the last epoch's; 0 keeps the "
+                                     "last epoch (the behaviour before this flag). The metrics and predictions "
+                                     "files are written from the weights that are kept"},
     "eval_minimal_output":  {"type": int, "default": 1, "help": "With --evaluate_only: if 1 (default), only append to the summary metrics file(s) (no plots, per-run metrics or prediction CSVs); 0 writes them all"},
     
 }
@@ -331,6 +336,7 @@ SCRIPT_ARGS_MAP = {
         "--log_freq",
         "--shared_hidden_layers",
         "--head_hidden_layers",
+        "--save_best",
         "--evaluate_only",
         "--eval_minimal_output",
         "--from_scratch",

@@ -76,9 +76,17 @@ class BaseLightningModule(pl.LightningModule):
     def forward(self, x):
         return self.model(x)
 
+    def optimizer_param_groups(self):
+        """
+        Parameter groups for AdamW. One group with every parameter at the peak learning
+        rate; a subclass can split the parameters into groups with their own lr (see
+        BGCMultiTaskLightningModule, which gives each task's head its own).
+        """
+        return [{"params": list(self.model.parameters())}]
+
     def configure_optimizers(self):
         optimizer = AdamW(
-            self.model.parameters(),
+            self.optimizer_param_groups(),
             lr=self.lr,  # peak learning rate; the scheduler multiplies it by a factor <= 1
             betas=self.betas,
             weight_decay=self.weight_decay
@@ -262,6 +270,33 @@ class BGCMultiTaskLightningModule(BaseLightningModule):
 
     def _empty_task_sums(self):
         return [[0.0, 0] for _ in self.task_specs]
+
+    def optimizer_param_groups(self):
+        """
+        One parameter group per task whose head_lr_scale is not 1, at lr * head_lr_scale,
+        and one group with everything else (the encoder, the shared trunk and the heads
+        at scale 1) at the peak learning rate. The scheduler's warmup and cosine factor
+        multiplies every group, so a scaled head keeps the same schedule shape at a lower
+        peak. A head at a lower rate reaches its best validation loss later, which is the
+        point of the setting: a task that overfits early can be brought into line with
+        the others without changing the shared trunk's training.
+        """
+        scaled_groups, scaled_ids = [], set()
+        for task_index, spec in enumerate(self.task_specs):
+            scale = float(spec.get("head_lr_scale", 1.0) or 1.0)
+            if scale == 1.0:
+                continue
+            head_params = list(self.model.heads[task_index].parameters())
+            if not head_params:  # a head with no parameters of its own cannot happen, but be safe
+                continue
+            scaled_groups.append({"params": head_params, "lr": self.lr * scale})
+            scaled_ids.update(id(param) for param in head_params)
+            print(f"Task {spec['name']!r}: head learning rate {self.lr * scale:g} "
+                  f"(head_lr_scale {scale:g} of the peak {self.lr:g})", flush=True)
+        if not scaled_groups:
+            return super().optimizer_param_groups()
+        rest = [param for param in self.model.parameters() if id(param) not in scaled_ids]
+        return [{"params": rest}] + scaled_groups
 
     def _log_if_attached(self, name, value, **kwargs):
         """ self.log() only works while the module is attached to a trainer (the tests
@@ -565,6 +600,61 @@ class LossHistoryCallback(pl.Callback):
         print(f"EP{epoch}, train: avg_loss={train_loss}, val_loss={val_loss}", flush=True)
         if self.write_fn is not None and epoch in self.write_epochs:
             self.write_fn(self.train_loss_list, self.val_loss_list)
+
+
+class BestEpochCallback(pl.Callback):
+    """
+    Keeps a copy of the model's weights from the epoch with the lowest validation loss,
+    so training can end on those weights instead of the last epoch's. Without it a run
+    that starts overfitting keeps the final, worse model.
+
+    The validation loss is read from a LossHistoryCallback, which appends one entry per
+    epoch in its own on_validation_epoch_end; pass this callback AFTER that one in the
+    Trainer's callbacks list, so its hook has already run for the epoch (Lightning calls
+    the callbacks in list order).
+
+    The weights are copied to CPU memory, so one extra copy of the model is held.
+    Call restore(model) after trainer.fit to put the best weights back.
+    """
+    def __init__(self, loss_history):
+        super().__init__()
+        self.loss_history = loss_history
+        self.best_epoch = None
+        self.best_loss = None
+        self.best_state = None
+        self._seen = 0
+
+    def on_validation_epoch_end(self, trainer, pl_module):
+        if trainer.sanity_checking:
+            return
+        val_loss_list = self.loss_history.val_loss_list
+        if len(val_loss_list) <= self._seen:  # this epoch's loss is not recorded yet
+            return
+        self._seen = len(val_loss_list)
+        val_loss = val_loss_list[-1]
+        if not math.isfinite(val_loss):  # NaN/inf must never count as an improvement
+            return
+        if self.best_loss is not None and val_loss >= self.best_loss:
+            return
+        self.best_loss = val_loss
+        self.best_epoch = trainer.current_epoch
+        self.best_state = {key: value.detach().to("cpu").clone()
+                           for key, value in pl_module.model.state_dict().items()}
+
+    def restore(self, model):
+        """
+        Loads the best epoch's weights into model. Returns True if they were restored,
+        False when no epoch was recorded (no validation ran, or every loss was NaN), in
+        which case model keeps the last epoch's weights.
+        """
+        if self.best_state is None:
+            print("No best epoch recorded: keeping the weights from the last epoch", flush=True)
+            return False
+        model.load_state_dict({key: value.to(next(model.parameters()).device)
+                               for key, value in self.best_state.items()})
+        print(f"Restored the weights from epoch {self.best_epoch} "
+              f"(lowest validation loss {self.best_loss:.6g})", flush=True)
+        return True
 
 
 class BGCTrainer:

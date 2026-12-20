@@ -21,7 +21,7 @@ from src.data.loading import (
     parse_multitask_spec, parse_multitask_label_file, load_multitask_labels, multitask_arrays)
 from src.data.wrappers import BGCMultiTaskTokenIdDataset, batch_padding_collate
 from src.models.architecture import BGC_MLM, BGCMultiTask
-from src.training.trainer import BGCMultiTaskLightningModule
+from src.training.trainer import BGCMultiTaskLightningModule, BestEpochCallback
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'scripts'))
 from run_multitask import class_weights, use_pos_weights_for
@@ -510,3 +510,172 @@ def test_positive_weights_are_used_for_multilabel(encoder, multitask_setup):
     unweighted = BGCMultiTaskLightningModule(model, multitask_setup["task_specs"])
     assert pl_module.task_loss(1, outputs[1], batch).item() != \
         pytest.approx(unweighted.task_loss(1, outputs[1], batch).item())
+
+
+# ---------------------------------------------------------------------------
+# head_lr_scale: a slower head for a task that overfits early
+# ---------------------------------------------------------------------------
+
+def test_head_lr_scale_defaults_to_one(label_files):
+    """ The column is absent from the fixture's spec file. """
+    assert [t["head_lr_scale"] for t in parse_multitask_spec(label_files["spec"])] == [1.0, 1.0, 1.0]
+
+
+def test_head_lr_scale_column_is_parsed(tmp_path, label_files):
+    spec = tmp_path / "lrscale.csv"
+    with open(spec, "w", newline="") as f:
+        csv.writer(f).writerows([["label_file", "task_type", "head_lr_scale"],
+                                 [label_files["regression"], "regression", 0.25],
+                                 [label_files["multilabel"], "multilabel", ""]])
+    tasks = parse_multitask_spec(str(spec))
+    assert tasks[0]["head_lr_scale"] == 0.25
+    assert tasks[1]["head_lr_scale"] == 1.0  # blank follows the default
+
+
+def test_head_lr_scale_column_alias(tmp_path, label_files):
+    spec = tmp_path / "lralias.csv"
+    with open(spec, "w", newline="") as f:
+        csv.writer(f).writerows([["label_file", "task_type", "lr_scale"],
+                                 [label_files["regression"], "regression", 0.5]])
+    assert parse_multitask_spec(str(spec))[0]["head_lr_scale"] == 0.5
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "fast"])
+def test_head_lr_scale_rejects_bad_values(tmp_path, label_files, value):
+    spec = tmp_path / f"badlr{value}.csv"
+    with open(spec, "w", newline="") as f:
+        csv.writer(f).writerows([["label_file", "task_type", "head_lr_scale"],
+                                 [label_files["regression"], "regression", value]])
+    with pytest.raises(ValueError, match="head_lr_scale"):
+        parse_multitask_spec(str(spec))
+
+
+def _scaled_module(encoder, multitask_setup, scales, lr=1e-3):
+    specs = [dict(spec, head_lr_scale=scale) for spec, scale in zip(multitask_setup["task_specs"], scales)]
+    model = BGCMultiTask(encoder, 16, specs)
+    return BGCMultiTaskLightningModule(model, specs, lr=lr), model
+
+
+def test_param_groups_are_one_group_when_every_scale_is_one(encoder, multitask_setup):
+    pl_module, model = _scaled_module(encoder, multitask_setup, [1.0, 1.0, 1.0])
+    groups = pl_module.optimizer_param_groups()
+    assert len(groups) == 1
+    assert "lr" not in groups[0]  # the optimizer's own lr applies
+    assert len(groups[0]["params"]) == len(list(model.parameters()))
+
+
+def test_param_groups_give_a_scaled_head_its_own_lr(encoder, multitask_setup):
+    """ The scaled head's parameters sit in their own group at lr * scale, once. """
+    pl_module, model = _scaled_module(encoder, multitask_setup, [0.25, 1.0, 1.0], lr=1e-3)
+    groups = pl_module.optimizer_param_groups()
+    assert len(groups) == 2
+    rest, scaled = groups
+    assert scaled["lr"] == pytest.approx(1e-3 * 0.25)
+    head_ids = {id(p) for p in model.heads[0].parameters()}
+    assert {id(p) for p in scaled["params"]} == head_ids
+    # the other parameters keep the peak rate, and nothing is in two groups
+    assert "lr" not in rest
+    assert not ({id(p) for p in rest["params"]} & head_ids)
+    assert len(rest["params"]) + len(scaled["params"]) == len(list(model.parameters()))
+
+
+def test_param_groups_cover_every_parameter_with_several_scales(encoder, multitask_setup):
+    pl_module, model = _scaled_module(encoder, multitask_setup, [0.25, 1.0, 0.5], lr=1e-3)
+    groups = pl_module.optimizer_param_groups()
+    assert [group.get("lr") for group in groups] == [None, pytest.approx(2.5e-4), pytest.approx(5e-4)]
+    grouped = [id(p) for group in groups for p in group["params"]]
+    assert len(grouped) == len(set(grouped)), "a parameter is in more than one group"
+    assert set(grouped) == {id(p) for p in model.parameters()}
+    # the shared trunk stays at the peak rate even though two heads are scaled
+    shared_ids = {id(p) for p in model.dense_layers.parameters()}
+    assert shared_ids <= {id(p) for p in groups[0]["params"]}
+
+
+def test_scaled_head_takes_a_smaller_step(encoder, multitask_setup):
+    """
+    One AdamW step: the scaled head moves less than the same head at scale 1. AdamW
+    normalizes by the gradient size, so the step is set by the group's lr.
+    """
+    def head_step(scale):
+        torch.manual_seed(0)
+        pl_module, model = _scaled_module(encoder, multitask_setup, [scale, 1.0, 1.0], lr=1e-3)
+        before = model.heads[0][-1].weight.detach().clone()
+        optimizer = torch.optim.AdamW(pl_module.optimizer_param_groups(), lr=pl_module.lr)
+        batch = batch_padding_collate([multitask_setup["dataset"][i] for i in range(5)])
+        pl_module._loss(batch, "train").backward()
+        optimizer.step()
+        return (model.heads[0][-1].weight.detach() - before).abs().mean().item()
+
+    assert head_step(0.25) == pytest.approx(0.25 * head_step(1.0), rel=0.05)
+
+
+# ---------------------------------------------------------------------------
+# BestEpochCallback: end training on the best epoch's weights
+# ---------------------------------------------------------------------------
+
+class _FakeTrainer:
+    def __init__(self):
+        self.current_epoch = 0
+        self.sanity_checking = False
+
+
+class _FakeLossHistory:
+    def __init__(self):
+        self.val_loss_list = []
+
+
+def _run_epochs(callback, trainer, pl_module, losses, history, mark=None):
+    """ Feeds one validation loss per epoch, as LossHistoryCallback would. """
+    for epoch, loss in enumerate(losses):
+        trainer.current_epoch = epoch
+        if mark is not None:
+            mark(pl_module, epoch)
+        history.val_loss_list.append(loss)
+        callback.on_validation_epoch_end(trainer, pl_module)
+
+
+def test_best_epoch_tracks_the_lowest_validation_loss(encoder, multitask_setup):
+    pl_module = _module(encoder, multitask_setup)
+    history, trainer = _FakeLossHistory(), _FakeTrainer()
+    callback = BestEpochCallback(history)
+    _run_epochs(callback, trainer, pl_module, [1.0, 0.7, 0.4, 0.5, 0.9], history)
+    assert callback.best_epoch == 2
+    assert callback.best_loss == pytest.approx(0.4)
+
+
+def test_best_epoch_restores_those_weights(encoder, multitask_setup):
+    """ The restored weights are the ones the model had at the best epoch, not the last. """
+    pl_module = _module(encoder, multitask_setup)
+    history, trainer = _FakeLossHistory(), _FakeTrainer()
+    callback = BestEpochCallback(history)
+    weight = pl_module.model.heads[0][-1].weight
+
+    def mark(module, epoch):  # a different weight value each epoch, so the epoch is identifiable
+        with torch.no_grad():
+            weight.fill_(float(epoch))
+
+    _run_epochs(callback, trainer, pl_module, [1.0, 0.3, 0.8], history, mark=mark)
+    assert weight.detach().flatten()[0].item() == pytest.approx(2.0)  # the last epoch's value
+    assert callback.restore(pl_module.model) is True
+    assert weight.detach().flatten()[0].item() == pytest.approx(1.0)  # epoch 1, the best
+
+
+def test_best_epoch_ignores_the_sanity_check_and_nan_losses(encoder, multitask_setup):
+    pl_module = _module(encoder, multitask_setup)
+    history, trainer = _FakeLossHistory(), _FakeTrainer()
+    callback = BestEpochCallback(history)
+    trainer.sanity_checking = True
+    history.val_loss_list.append(0.01)  # a sanity-check value must not be taken as the best
+    callback.on_validation_epoch_end(trainer, pl_module)
+    assert callback.best_state is None
+    trainer.sanity_checking = False
+    history.val_loss_list = []
+    _run_epochs(callback, trainer, pl_module, [float("nan"), 0.6, float("inf")], history)
+    assert callback.best_epoch == 1 and callback.best_loss == pytest.approx(0.6)
+
+
+def test_restore_without_a_best_epoch_keeps_the_last_weights(encoder, multitask_setup, capsys):
+    pl_module = _module(encoder, multitask_setup)
+    callback = BestEpochCallback(_FakeLossHistory())
+    assert callback.restore(pl_module.model) is False
+    assert "last epoch" in capsys.readouterr().out
