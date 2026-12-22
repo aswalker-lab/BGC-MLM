@@ -78,10 +78,17 @@ ARGUMENT_MAP = {
                                      "before that head's output layer (default 1; 0 makes each head a single "
                                      "linear layer)"},
     "save_best":            {"type": int, "default": 1,
-                             "help": "Multitask: if 1 (default), end training on the weights from the epoch with "
-                                     "the lowest total validation loss instead of the last epoch's; 0 keeps the "
+                             "help": "If 1 (default), end training on the weights from the epoch with "
+                                     "the lowest (total) validation loss instead of the last epoch's; 0 keeps the "
                                      "last epoch (the behaviour before this flag). The metrics and predictions "
                                      "files are written from the weights that are kept"},
+    "reverse_prob":         {"type": float, "default": 0.5,
+                             "help": "Probability of reversing a training BGC's token order (data augmentation: "
+                                     "a BGC read in either direction makes the same product; the structural "
+                                     "tokens <gene>/<short-gap>/<long-gap> describe symmetric relations between "
+                                     "neighbouring domains, so only the span between CLS and SEP is reversed). "
+                                     "Default 0.5; 0 disables the augmentation. Validation and test are never "
+                                     "reversed"},
     "eval_minimal_output":  {"type": int, "default": 1, "help": "With --evaluate_only: if 1 (default), only append to the summary metrics file(s) (no plots, per-run metrics or prediction CSVs); 0 writes them all"},
     
 }
@@ -281,6 +288,7 @@ SCRIPT_ARGS_MAP = {
         "--num_workers",
         "--epochs",
         "--train_fraction",
+        "--reverse_prob",
         "--lr",
         "--warmup_fraction",
     ],
@@ -302,10 +310,12 @@ SCRIPT_ARGS_MAP = {
         "--use_pos_weights",
         "--write_metrics",
         "--train_fraction",
+        "--reverse_prob",
         "--bgc_list",
         "--token_list_file",
         "--num_workers",
         "--log_freq",
+        "--save_best",
         "--evaluate_only",
         "--eval_minimal_output",
         "--from_scratch",
@@ -334,6 +344,7 @@ SCRIPT_ARGS_MAP = {
         "--token_list_file",
         "--num_workers",
         "--log_freq",
+        "--reverse_prob",
         "--shared_hidden_layers",
         "--head_hidden_layers",
         "--save_best",
@@ -359,10 +370,12 @@ SCRIPT_ARGS_MAP = {
         "--freeze",
         "--epochs",             # default 400 (SCRIPT_DEFAULTS), as regressionTask.py
         "--train_fraction",
+        "--reverse_prob",
         "--bgc_list",
         "--token_list_file",
         "--num_workers",
         "--log_freq",
+        "--save_best",
         "--evaluate_only",
         "--eval_minimal_output",
         "--from_scratch",
@@ -485,6 +498,8 @@ def parse_args(script_name, args_list=None, debug=False) -> argparse.Namespace:
         parser.error(f"--lr must be > 0, got {args.lr}")
     if hasattr(args, "warmup_fraction") and not 0 <= args.warmup_fraction < 1:
         parser.error(f"--warmup_fraction must be >= 0 and < 1, got {args.warmup_fraction}")
+    if hasattr(args, "reverse_prob") and not 0 <= args.reverse_prob <= 1:
+        parser.error(f"--reverse_prob must be >= 0 and <= 1, got {args.reverse_prob}")
     for layers_arg in ("shared_hidden_layers", "head_hidden_layers"):
         if getattr(args, layers_arg, 0) < 0:
             parser.error(f"--{layers_arg} must be >= 0, got {getattr(args, layers_arg)}")

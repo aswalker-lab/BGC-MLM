@@ -10,7 +10,13 @@ Usage:
     python scripts/run_pretraining.py <MODEL_NAME> <UNKNOWN_THRESHOLD> <MAX_BGC_LENGTH> \
         <D_MODEL> <N_LAYERS> <HEADS> <DROPOUT> <BATCH_SIZE> <DATABASE_FILE> \
         [--seed 0] [--thread_count 8] [--epochs 50] [--train_fraction 0.9] \
-        [--log_freq 100] [--num_workers N] [--lr 5e-4] [--warmup_fraction 0.06]
+        [--reverse_prob 0.5] [--log_freq 100] [--num_workers N] [--lr 5e-4] [--warmup_fraction 0.06]
+
+--reverse_prob is data augmentation: with that probability a training BGC's token order is
+reversed (a BGC read in either direction makes the same product). Only the span between
+CLS and SEP is reversed, so CLS/SEP/PAD stay in place; the structural tokens
+<gene>/<short-gap>/<long-gap> describe symmetric relations between neighbouring domains
+and need no rewriting. The validation split is never reversed. Pass 0 to disable it.
 
 Outputs (written to the current directory unless MODEL_NAME includes a path):
     <MODEL_NAME>                                    model state_dict

@@ -1,12 +1,103 @@
 import torch
 import random
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Subset, random_split
 from torch.utils.data.dataloader import default_collate
 from src.data.datasets import BGCDataset
 
 
 # Per-position token keys of the dataset items; trimmed by batch_padding_collate
 SEQUENCE_KEYS = ("bert_input", "bert_label")
+
+# Default probability of reversing a training BGC (reverse_prob of the TokenId datasets)
+DEFAULT_REVERSE_PROB = 0.5
+
+
+def reverse_content_span(sequence, pad_id=0):
+    """
+    Reverses the token order of one BGC, keeping CLS first, SEP last and PAD trailing.
+
+    Data augmentation for the fact that a BGC read in either direction makes the same
+    product: bgc_reprocessing.py tokenizes domains in genomic-coordinate order (strand is
+    ignored), so the reverse order is an equally valid reading of the same cluster.
+
+    Only the content span sequence[1 : length - 1] is reversed, where length is the number
+    of non-PAD positions (CLS + domains/structural tokens + SEP). CLS stays at position 0,
+    SEP at the end of the content and PAD stays trailing. Reversing the whole padded row
+    instead would put PAD at the front, which batch_padding_collate (which trims to the
+    last non-PAD position) cannot shorten, so every batch would run at max_bgc_length.
+
+    The structural tokens <gene>, <short-gap> and <long-gap> need no rewriting. Each sits
+    BETWEEN two neighbouring domains and states a symmetric relation about that pair:
+    <gene> that they are on different genes, <short-gap>/<long-gap> the intergenic
+    distance between them. A separator between positions i and i+1 is still between those
+    two domains after the flip, so reversing the interleaved list in place is correct, and
+    a structural token (which by construction never starts or ends a sequence) cannot be
+    moved next to CLS or SEP.
+
+    Args:
+        sequence (torch.Tensor): 1D token indices, CLS + content + SEP + PAD..., with no
+            PAD inside the content (reverse BEFORE masking, which can insert PAD).
+        pad_id (int): index of PAD (0; asserted by src.data.loading).
+
+    Returns:
+        torch.Tensor: a new tensor with the content span reversed (the input is not
+        modified). Returned unchanged when there is nothing to reverse (fewer than two
+        content tokens between CLS and SEP).
+    """
+    length = int((sequence != pad_id).sum())  # CLS + content + SEP
+    if length < 4:  # CLS, SEP and at most one content token: reversal is a no-op
+        return sequence
+    reversed_sequence = sequence.clone()
+    reversed_sequence[1:length - 1] = sequence[1:length - 1].flip(0)
+    return reversed_sequence
+
+
+def maybe_reverse_content_span(sequence, reverse_prob, pad_id=0):
+    """
+    reverse_content_span with probability reverse_prob, otherwise sequence unchanged.
+
+    The coin is drawn with torch.rand, so pl.seed_everything(seed, workers=True) makes the
+    augmentation reproducible and gives each DataLoader worker its own stream. The draw
+    happens per __getitem__, so a BGC is seen in both orientations across epochs.
+    """
+    if reverse_prob <= 0:
+        return sequence
+    if reverse_prob < 1 and float(torch.rand(())) >= reverse_prob:
+        return sequence
+    return reverse_content_span(sequence, pad_id)
+
+
+def check_reverse_prob(reverse_prob):
+    """ Validates a reverse_prob argument and returns it as a float. """
+    reverse_prob = float(reverse_prob)
+    if not 0 <= reverse_prob <= 1:
+        raise ValueError(f"reverse_prob must be between 0 and 1, got {reverse_prob}")
+    return reverse_prob
+
+
+def augmented_random_split(train_dataset, eval_dataset, n_train):
+    """
+    Splits into train/val the way the scripts did, but with the validation split (and a
+    second view of the training split) taken from an unaugmented copy of the dataset.
+
+    train_dataset and eval_dataset must hold the same rows in the same order and differ
+    only in reverse_prob (> 0 and 0). random_split runs on train_dataset exactly as
+    before, so with the same --seed the indices of both splits are unchanged; the
+    validation Subset is then re-pointed at eval_dataset, so validation loss, metrics and
+    predictions are always computed on the stored (unreversed) orientation.
+
+    Returns:
+        (train_set, val_set, eval_train_set): train_set is augmented, val_set and
+        eval_train_set are not. All three are Subsets with an .indices attribute;
+        eval_train_set holds the same indices as train_set, for metrics after training.
+    """
+    if len(train_dataset) != len(eval_dataset):
+        raise ValueError(f"train and eval datasets differ in length: {len(train_dataset)} "
+                         f"and {len(eval_dataset)}")
+    n_total = len(train_dataset)
+    train_set, val_set = random_split(train_dataset, [n_train, n_total - n_train])
+    train_indices, val_indices = list(train_set.indices), list(val_set.indices)
+    return train_set, Subset(eval_dataset, val_indices), Subset(eval_dataset, train_indices)
 
 
 def batch_padding_collate(batch):
@@ -92,10 +183,17 @@ class MLMTokenIdDataset(Dataset):
     (UNK and the structural tokens <gene>, <short-gap>, <long-gap> can be drawn).
     The original drew from the whole vocabulary, so a token could be replaced by
     PAD, which the attention mask then treated as padding.
+
+    reverse_prob is the probability of reversing the BGC's token order (reverse_content_span)
+    before masking, as data augmentation: a reversed BGC is the same cluster read in the
+    other direction and makes the same product. Reversing before masking keeps bert_label
+    aligned with bert_input and keeps the content span free of the PAD that the random
+    replacement can introduce. Use 0 for validation and test.
     """
-    def __init__(self, data, token_list, seq_len=20):
+    def __init__(self, data, token_list, seq_len=20, reverse_prob=0.0):
         self.seq_len = seq_len
         self.token_list = token_list
+        self.reverse_prob = check_reverse_prob(reverse_prob)
         self.lines = data
         self.corpus_lines = len(data)
         self.pad_id = token_list.index("PAD")
@@ -115,6 +213,8 @@ class MLMTokenIdDataset(Dataset):
 
     def maskSequence(self, sequence):
         sequence = torch.as_tensor(sequence, dtype=torch.long)
+        # Augmentation first: on the stored row, which has no PAD inside the content span
+        sequence = maybe_reverse_content_span(sequence, self.reverse_prob, self.pad_id)
         special = (sequence == self.pad_id) | (sequence == self.cls_id) | (sequence == self.sep_id)
         prob = torch.rand(sequence.shape)
         selected = (prob < 0.15) & ~special
@@ -252,13 +352,20 @@ class BGCClassificationTokenIdDataset(Dataset):
         classification_label  0/1 labels
     Unlike BGCClassificationDatasets, tensors stay on the CPU (moving them to CUDA
     inside __getitem__ breaks DataLoader worker processes); Lightning moves batches.
+
+    reverse_prob is the probability of reversing the BGC's token order
+    (reverse_content_span) as data augmentation; the labels are per BGC, so a reversed
+    BGC keeps them. Use 0 for validation, test and any evaluation pass. Inherited by
+    BGCRegressionTokenIdDataset and BGCMultiTaskTokenIdDataset.
     """
-    def __init__(self, data, token_list, classifications, seq_len=20):
+    def __init__(self, data, token_list, classifications, seq_len=20, reverse_prob=0.0):
         self.seq_len = seq_len
         self.token_list = token_list
+        self.reverse_prob = check_reverse_prob(reverse_prob)
         self.lines = data
         self.classifications = classifications
         self.corpus_lines = len(data)
+        self.pad_id = token_list.index("PAD")
         self.special_ids = torch.tensor([token_list.index(t) for t in ("PAD", "CLS", "SEP")])
 
     def __len__(self):
@@ -270,8 +377,13 @@ class BGCClassificationTokenIdDataset(Dataset):
     def get_classification(self, index):
         return self.classifications[index]
 
-    def __getitem__(self, item):
+    def bert_input_for(self, item):
+        """ The BGC's token indices, reversed with probability reverse_prob. """
         bert_input = torch.as_tensor(self.get_sent(item), dtype=torch.long)
+        return maybe_reverse_content_span(bert_input, self.reverse_prob, self.pad_id)
+
+    def __getitem__(self, item):
+        bert_input = self.bert_input_for(item)
         bert_label = torch.where(torch.isin(bert_input, self.special_ids), torch.zeros_like(bert_input), bert_input)
         classification_label = torch.as_tensor(self.get_classification(item), dtype=torch.long)
         return {"bert_input": bert_input, "bert_label": bert_label, "classification_label": classification_label}
@@ -287,15 +399,16 @@ class BGCRegressionTokenIdDataset(BGCClassificationTokenIdDataset):
         bert_label        token indices with CLS/SEP/PAD set to 0 (unused by the regression model)
         regression_value  float32 targets
     Tensors stay on the CPU (see BGCClassificationTokenIdDataset).
+    reverse_prob: see BGCClassificationTokenIdDataset.
     """
-    def __init__(self, data, token_list, values, seq_len=20):
-        super().__init__(data, token_list, values, seq_len=seq_len)
+    def __init__(self, data, token_list, values, seq_len=20, reverse_prob=0.0):
+        super().__init__(data, token_list, values, seq_len=seq_len, reverse_prob=reverse_prob)
 
     def get_values(self, index):
         return self.classifications[index]
 
     def __getitem__(self, item):
-        bert_input = torch.as_tensor(self.get_sent(item), dtype=torch.long)
+        bert_input = self.bert_input_for(item)
         bert_label = torch.where(torch.isin(bert_input, self.special_ids), torch.zeros_like(bert_input), bert_input)
         regression_value = torch.as_tensor(self.get_values(item), dtype=torch.float32)
         return {"bert_input": bert_input, "bert_label": bert_label, "regression_value": regression_value}
@@ -394,11 +507,12 @@ class BGCMultiTaskTokenIdDataset(BGCClassificationTokenIdDataset):
         task<k>_mask      float32, 1 where task k has a label for this BGC: (n_outputs,)
                           for regression and multilabel, scalar for multiclass
     Tensors stay on the CPU (see BGCClassificationTokenIdDataset).
+    reverse_prob: see BGCClassificationTokenIdDataset.
     """
-    def __init__(self, data, token_list, task_targets, task_masks, seq_len=20):
+    def __init__(self, data, token_list, task_targets, task_masks, seq_len=20, reverse_prob=0.0):
         if len(task_targets) != len(task_masks):
             raise ValueError(f"{len(task_targets)} target arrays but {len(task_masks)} mask arrays")
-        super().__init__(data, token_list, None, seq_len=seq_len)
+        super().__init__(data, token_list, None, seq_len=seq_len, reverse_prob=reverse_prob)
         self.task_targets = task_targets
         self.task_masks = task_masks
 
@@ -407,7 +521,7 @@ class BGCMultiTaskTokenIdDataset(BGCClassificationTokenIdDataset):
                                   "(task_targets); use __getitem__")
 
     def __getitem__(self, item):
-        bert_input = torch.as_tensor(self.get_sent(item), dtype=torch.long)
+        bert_input = self.bert_input_for(item)
         bert_label = torch.where(torch.isin(bert_input, self.special_ids), torch.zeros_like(bert_input), bert_input)
         batch = {"bert_input": bert_input, "bert_label": bert_label}
         for k, (targets, mask) in enumerate(zip(self.task_targets, self.task_masks)):

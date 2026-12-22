@@ -16,8 +16,17 @@ Usage (from the repository root):
     python scripts/run_regression.py <PRETRAINED_MODEL> <UNKNOWN_THRESHOLD> <MAX_BGC_LENGTH> \
         <D_MODEL> <N_LAYERS> <HEADS> <DROPOUT> <BATCH_SIZE> <DATABASE_FILE> <REGRESSION_VALUES_FILE> \
         [--seed 0] [--model_output regression] [--freeze 1] [--epochs 400] [--train_fraction 0.9] \
-        [--bgc_list FILE] [--token_list_file FILE] [--num_workers N] [--log_freq 100] [--lr LR] [--warmup_fraction 0.06] \
+        [--reverse_prob 0.5] [--bgc_list FILE] [--token_list_file FILE] [--num_workers N] [--log_freq 100] \
+        [--save_best 1] [--lr LR] [--warmup_fraction 0.06] \
         [--evaluate_only [--eval_minimal_output 1]] [--from_scratch --freeze 0]
+
+--reverse_prob is data augmentation: with that probability a training BGC's token order is
+reversed (a BGC read in either direction makes the same product, and the targets are per
+BGC). Only the span between CLS and SEP is reversed. The validation split and every
+evaluation pass use the stored order. Pass 0 to disable it.
+--save_best 1 (the default) ends training on the weights from the epoch with the lowest
+validation loss instead of the last epoch's; the saved model, the metrics, plots and
+predictions use those weights. Pass 0 for the previous behaviour.
 
 REGRESSION_VALUES_FILE: CSV, header "bgc_id,<target1>,<target2>,..." then one row of
 numeric values per BGC. bgc_id is matched to database rows by locus/region (see
@@ -49,7 +58,7 @@ import math
 import numpy as np
 import torch
 import pytorch_lightning as pl
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader
 from sklearn.metrics import mean_squared_error, mean_absolute_error
 from scipy.stats import pearsonr
 import matplotlib
@@ -59,10 +68,12 @@ import matplotlib.pyplot as plt
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from src.utils import arg_parse
 from src.data.loading import parse_regression_file, load_labeled_token_id_matrix
-from src.data.wrappers import BGCRegressionTokenIdDataset, batch_padding_collate
+from src.data.wrappers import (BGCRegressionTokenIdDataset, batch_padding_collate,
+                               augmented_random_split)
 from src.models.architecture import BGCRegression, check_layernorm_keys
 from src.models.wrappers import create_mlm_model
-from src.training.trainer import BGCRegressionLightningModule, LossHistoryCallback, default_num_workers, single_process_plugins
+from src.training.trainer import (BGCRegressionLightningModule, LossHistoryCallback, BestEpochCallback,
+                                  default_num_workers, single_process_plugins)
 
 
 def load_token_list(path):
@@ -262,6 +273,10 @@ def main(argv=None):
         raise ValueError(f"{args.regression_file}: header has {len(regression_types)} targets "
                          f"but rows have {n_tasks} values")
 
+    # Two views of the same rows: the training split reverses a BGC's token order with
+    # probability --reverse_prob, every evaluation uses the stored order
+    train_dataset = BGCRegressionTokenIdDataset(
+        padded_bgcs, token_list, y_vals, seq_len=args.max_bgc_length, reverse_prob=args.reverse_prob)
     regression_dataset = BGCRegressionTokenIdDataset(
         padded_bgcs, token_list, y_vals, seq_len=args.max_bgc_length)
 
@@ -292,8 +307,15 @@ def main(argv=None):
         return
 
     n_train = math.floor(args.train_fraction * len(bgc_names))
-    train_set, val_set = random_split(regression_dataset, [n_train, len(bgc_names) - n_train])
+    # train_set is augmented; val_set and eval_train_set (the training BGCs, for the metrics,
+    # plots and predictions below) come from the unaugmented dataset. The split itself is as
+    # before for a given --seed.
+    train_set, val_set, eval_train_set = augmented_random_split(
+        train_dataset, regression_dataset, n_train)
     print(f"train len {len(train_set)}, val len {len(val_set)}")
+    print(f"Reversed-BGC augmentation: p={args.reverse_prob} on the training split "
+          "(validation and the metrics are never reversed)" if args.reverse_prob else
+          "Reversed-BGC augmentation: off (--reverse_prob 0)")
 
     regression_model = BGCRegression(mlm.bgc_mlm, args.d_model, n_tasks, freeze=freeze)
     # Standardize the targets with the mean/std of the TRAINING split only (stored in the
@@ -313,25 +335,31 @@ def main(argv=None):
         warmup_fraction=args.warmup_fraction)
     # Original wrote the loss file after epochs 10, 20 and 50, and at the end
     loss_history = LossHistoryCallback(write_fn=write_loss_file, write_epochs=(10, 20, 50), log_freq=args.log_freq)
+    # after loss_history in the callbacks list: it reads that epoch's recorded validation loss
+    best_epoch = BestEpochCallback(loss_history) if args.save_best else None
     trainer = pl.Trainer(
         max_epochs=args.epochs,
         accelerator="auto",
         devices=1,
         enable_checkpointing=True,
         default_root_dir=os.getcwd(),
-        callbacks=[loss_history],
+        callbacks=[loss_history] + ([best_epoch] if best_epoch else []),
         plugins=single_process_plugins(),  # ignore Slurm --ntasks (single process)
         enable_progress_bar=False  # LossHistoryCallback prints every log_freq batches instead
     )
     print(f"DataLoader workers: {num_workers}")
     print(f"Peak learning rate: {arg_parse.finetune_lr(args):g}" + ("" if args.lr is not None else " (default for this --freeze/--from_scratch setting)"))
-    print("Starting Training with PyTorch Lightning...")
+    print("Starting Training with PyTorch Lightning..."
+          + ("" if best_epoch else " (--save_best 0: the last epoch's weights are kept)"))
     trainer.fit(pl_module, train_loader, val_loader)
     write_loss_file(loss_history.train_loss_list, loss_history.val_loss_list)
+    # the saved model, and the metrics below, use the restored weights
+    if best_epoch:
+        best_epoch.restore(regression_model)
 
     # check metrics
     val_true, val_predictions = predict(regression_model, val_set, args.batch_size, device)
-    train_true, train_predictions = predict(regression_model, train_set, args.batch_size, device)
+    train_true, train_predictions = predict(regression_model, eval_train_set, args.batch_size, device)
     print(val_predictions.shape)
     splits = [("train", train_true, train_predictions), ("val", val_true, val_predictions)]
     rows = regression_metrics(regression_types, splits)

@@ -13,7 +13,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 from torch.optim import AdamW
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader
 import pytorch_lightning as pl
 
 from ..models.factory import (
@@ -22,7 +22,8 @@ from ..models.factory import (
         cosine_distance_matrix
     )
 from ..models.architecture import BGC_MLM, MLM
-from ..data.wrappers import MLMTokenIdDataset, batch_padding_collate
+from ..data.wrappers import (MLMTokenIdDataset, batch_padding_collate, augmented_random_split,
+                            check_reverse_prob, DEFAULT_REVERSE_PROB)
 from ..data.loading import load_token_id_matrix
 from ..utils import arg_parse
 
@@ -692,8 +693,13 @@ class BGCTrainer:
         num_workers = self.args_dict.get("num_workers")
         self.num_workers = default_num_workers() if num_workers is None else num_workers
         
+        # Probability of reversing a training BGC's token order (data augmentation)
+        self.reverse_prob = check_reverse_prob(
+            self.args_dict.get("reverse_prob", DEFAULT_REVERSE_PROB))
+
         self.padded_bgcs = None  # (n_bgcs, max_bgc_length) int32 token indices, set by load_data()
         self.dataset = None
+        self.eval_dataset = None  # same rows, never reversed: used for the validation split
         self.train_set = None
         self.val_set = None
         self.bgc_mlm_model = None
@@ -771,12 +777,22 @@ class BGCTrainer:
 
         self.write_token_list()
 
-        self.dataset = MLMTokenIdDataset(self.padded_bgcs, self.token_list, seq_len=self.max_bgc_length)
+        # Two views of the same rows: the training split is augmented by reversing the token
+        # order with probability --reverse_prob, the validation split never is. random_split
+        # runs on the augmented dataset exactly as before, so the split itself is unchanged
+        # for a given --seed (topKPrediction.py rebuilds it that way).
+        self.dataset = MLMTokenIdDataset(self.padded_bgcs, self.token_list,
+                                         seq_len=self.max_bgc_length, reverse_prob=self.reverse_prob)
+        self.eval_dataset = MLMTokenIdDataset(self.padded_bgcs, self.token_list,
+                                              seq_len=self.max_bgc_length, reverse_prob=0.0)
         train_fraction = self.args_dict.get("train_fraction", 0.9)
         n_train = math.floor(train_fraction * len(self.dataset))
-        self.train_set, self.val_set = random_split(
-            self.dataset, [n_train, len(self.dataset) - n_train]
+        self.train_set, self.val_set, _ = augmented_random_split(
+            self.dataset, self.eval_dataset, n_train
         )
+        print(f"Reversed-BGC augmentation: p={self.reverse_prob} on the training split "
+              "(validation is never reversed)" if self.reverse_prob else
+              "Reversed-BGC augmentation: off (--reverse_prob 0)")
         print("train len " + str(len(self.train_set)))
         print("val len " + str(len(self.val_set)))
         print("vocab size " + str(len(self.token_list)))

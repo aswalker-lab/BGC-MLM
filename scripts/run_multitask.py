@@ -24,9 +24,16 @@ Usage (from the repository root):
         <D_MODEL> <N_LAYERS> <HEADS> <DROPOUT> <BATCH_SIZE> <DATABASE_FILE> <TASK_FILE> \
         [--seed 0] [--model_output multitask] [--freeze 1] [--epochs 400] \
         [--shared_hidden_layers 1] [--head_hidden_layers 1] [--use_pos_weights 1] [--save_best 1] \
-        [--write_metrics 1] [--train_fraction 0.9] [--bgc_list FILE] [--token_list_file FILE] \
-        [--num_workers N] [--log_freq 100] [--lr LR] [--warmup_fraction 0.06] \
+        [--write_metrics 1] [--train_fraction 0.9] [--reverse_prob 0.5] [--bgc_list FILE] \
+        [--token_list_file FILE] [--num_workers N] [--log_freq 100] [--lr LR] [--warmup_fraction 0.06] \
         [--evaluate_only [--eval_minimal_output 1]] [--from_scratch --freeze 0]
+
+--reverse_prob is data augmentation: with that probability a training BGC's token order is
+reversed (a BGC read in either direction makes the same product, and every task's labels
+are per BGC). Only the span between CLS and SEP is reversed, so CLS/SEP/PAD stay in place;
+the structural tokens <gene>/<short-gap>/<long-gap> describe symmetric relations between
+neighbouring domains and need no rewriting. The validation split and every evaluation pass
+use the stored order. Pass 0 to disable it.
 
 TASK_FILE: CSV with a header, one row per task:
     label_file,task_type[,task_name,weight,use_pos_weights,head_lr_scale,eval_metrics]
@@ -91,7 +98,7 @@ import math
 import numpy as np
 import torch
 import pytorch_lightning as pl
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader
 from scipy.stats import pearsonr
 from sklearn.metrics import (
     accuracy_score, balanced_accuracy_score, precision_score, recall_score, roc_auc_score,
@@ -103,7 +110,8 @@ from src.utils import arg_parse
 from src.data.loading import (
     parse_multitask_spec, load_multitask_labels, multitask_arrays, load_labeled_token_id_matrix)
 from src.utils.classification_metrics import OVERALL_COLUMNS, overall_metrics, one_hot
-from src.data.wrappers import BGCMultiTaskTokenIdDataset, batch_padding_collate
+from src.data.wrappers import (BGCMultiTaskTokenIdDataset, batch_padding_collate,
+                               augmented_random_split)
 from src.models.architecture import BGCMultiTask, check_layernorm_keys
 from src.models.wrappers import create_mlm_model
 from src.training.trainer import (
@@ -531,9 +539,15 @@ def main(argv=None):
                    "n_outputs": len(labels["output_names"]), "weight": task["weight"],
                    "head_lr_scale": task["head_lr_scale"]}
                   for task, labels in zip(tasks, task_labels)]
+    # Two views of the same rows: the training split reverses a BGC's token order with
+    # probability --reverse_prob, every evaluation uses the stored order
     dataset = BGCMultiTaskTokenIdDataset(
         padded_bgcs, token_list, [targets for targets, _, _ in task_arrays],
         [mask for _, mask, _ in task_arrays], seq_len=args.max_bgc_length)
+    train_dataset = BGCMultiTaskTokenIdDataset(
+        padded_bgcs, token_list, [targets for targets, _, _ in task_arrays],
+        [mask for _, mask, _ in task_arrays], seq_len=args.max_bgc_length,
+        reverse_prob=args.reverse_prob)
 
     # --from_scratch requires --freeze 0 (check_from_scratch_freeze)
     freeze = args.freeze != 0
@@ -559,8 +573,14 @@ def main(argv=None):
         return
 
     n_train = math.floor(args.train_fraction * len(bgc_names))
-    train_set, val_set = random_split(dataset, [n_train, len(bgc_names) - n_train])
+    # train_set is augmented; val_set and eval_train_set (the training BGCs, for the metrics
+    # and predictions below) come from the unaugmented dataset. The split itself is as before
+    # for a given --seed.
+    train_set, val_set, eval_train_set = augmented_random_split(train_dataset, dataset, n_train)
     print(f"train len {len(train_set)}, val len {len(val_set)}")
+    print(f"Reversed-BGC augmentation: p={args.reverse_prob} on the training split "
+          "(validation and the metrics are never reversed)" if args.reverse_prob else
+          "Reversed-BGC augmentation: off (--reverse_prob 0)")
 
     model = build_model()
     print(f"Head architecture: {args.shared_hidden_layers} shared hidden layer(s), then per task "
@@ -625,7 +645,7 @@ def main(argv=None):
 
     # check metrics
     val_predictions = predict(model, val_set, task_specs, args.batch_size, device)
-    train_predictions = predict(model, train_set, task_specs, args.batch_size, device)
+    train_predictions = predict(model, eval_train_set, task_specs, args.batch_size, device)
     rows = task_metrics(tasks, task_labels, [("train", train_predictions), ("val", val_predictions)])
     write_metrics_file(rows, output_path + "_metrics.csv")
     write_predictions_file(tasks, task_labels, bgc_names,
