@@ -197,7 +197,8 @@ class BGC_MLM(torch.nn.Module):
     """
 
     def __init__(
-        self, vocab_size, seq_len=20, d_model=768, n_layers=12, heads=12, dropout=0.1
+        self, vocab_size, seq_len=20, d_model=768, n_layers=12, heads=12, dropout=0.1,
+        domain_encoder=None, projection_hidden=0
     ):
         """
         :param vocab_size: vocab_size of total words
@@ -205,6 +206,14 @@ class BGC_MLM(torch.nn.Module):
         :param n_layers: numbers of Transformer blocks(layers)
         :param attn_heads: number of attention heads
         :param dropout: dropout rate
+        :param domain_encoder: Version 4. A DomainEncoder (src.models.esm_encoder) that
+            turns a domain's amino acid sequence into a vector. When given, the input
+            embedding is a DomainEmbedding: a PFAM domain's vector is the projected ESM-2
+            encoding of its own sequence, while the special and structural tokens keep a
+            separate learned table in the same space. None keeps the Version 3
+            MLMEmbedding, one learned row per token.
+        :param projection_hidden: width of a hidden layer in the ESM-to-d_model
+            projection (0, the default, makes it a single linear layer)
         """
 
         super().__init__()
@@ -217,9 +226,17 @@ class BGC_MLM(torch.nn.Module):
 
         # embedding for BERT, sum of positional, segment, token embeddings
         # dropout is passed on (the original always used MLMEmbedding's default of 0.1)
-        self.embedding = MLMEmbedding(
-            vocab_size=vocab_size, seq_len=seq_len, embed_size=d_model, dropout=dropout
-        )
+        if domain_encoder is None:
+            self.embedding = MLMEmbedding(
+                vocab_size=vocab_size, seq_len=seq_len, embed_size=d_model, dropout=dropout
+            )
+        else:
+            from .esm_encoder import DomainEmbedding
+            self.embedding = DomainEmbedding(
+                domain_encoder, vocab_size=vocab_size, d_model=d_model, dropout=dropout,
+                projection_hidden=projection_hidden
+            )
+        self.uses_domain_sequences = domain_encoder is not None
 
         # multi-layers transformer blocks, deep network
         self.encoder_blocks = torch.nn.ModuleList(
@@ -229,13 +246,23 @@ class BGC_MLM(torch.nn.Module):
             ]
         )
 
-    def forward(self, x):
+    def embed(self, x, domain_index=None):
+        """
+        Input embedding of the token indices x. domain_index (Version 4) names each
+        position's domain sequence, -1 where it has none; it is ignored by the Version 3
+        MLMEmbedding, so the same call works for both.
+        """
+        if self.uses_domain_sequences:
+            return self.embedding(x, domain_index)
+        return self.embedding(x)
+
+    def forward(self, x, domain_index=None):
         # attention masking for padded token
         # (batch_size, 1, seq_len, seq_len)
         mask = (x > 0).unsqueeze(1).repeat(1, x.size(1), 1).unsqueeze(1)
 
         # embedding the indexed sequence to sequence of vectors
-        x = self.embedding(x)
+        x = self.embed(x, domain_index)
 
         # running over multiple transformer blocks
         for encoder in self.encoder_blocks:
@@ -281,8 +308,8 @@ class MLM(torch.nn.Module):
         self.mask_lm = torch.nn.DataParallel(self.mask_lm)
         self.mask_lm.to(device)
 
-    def forward(self, x):
-        x = self.bgc_mlm(x)
+    def forward(self, x, domain_index=None):
+        x = self.bgc_mlm(x, domain_index)
         return self.mask_lm(x)
 
 
@@ -324,8 +351,8 @@ class BGCMultiLabelClassifier(torch.nn.Module):
         self.output = torch.nn.Sequential(torch.nn.Linear(int(d_model), n_tasks))
         self.d_model = d_model
 
-    def forward(self, x):
-        x = masked_mean(self.bgc_mlm(x), x)
+    def forward(self, x, domain_index=None):
+        x = masked_mean(self.bgc_mlm(x, domain_index), x)
         x = self.dense_layers(x)
         x = self.output(x)
         return x
@@ -379,8 +406,8 @@ class BGCRegression(torch.nn.Module):
         """ Standardized -> original units: z * std + mean """
         return predictions * self.target_std + self.target_mean
 
-    def forward(self, x):
-        x = masked_mean(self.bgc_mlm(x), x)
+    def forward(self, x, domain_index=None):
+        x = masked_mean(self.bgc_mlm(x, domain_index), x)
         x = self.dense_layers(x)
         x = self.output(x)
         return x
@@ -396,8 +423,8 @@ class BGCMetricLearning(torch.nn.Module):
         )
         self.output = torch.nn.Sequential(torch.nn.Linear(int(d_model), d_fp))
 
-    def forward(self, x):
-        x = self.bgc_mlm.embedding(x)
+    def forward(self, x, domain_index=None):
+        x = self.bgc_mlm.embed(x, domain_index)
         x = torch.mean(x, 1)
         x = self.dense_layers(x)
         x = self.output(x)
@@ -524,10 +551,10 @@ class BGCMultiTask(torch.nn.Module):
         target_mean, target_std = self.target_scaling(task_index)
         return predictions * target_std + target_mean
 
-    def encode(self, x):
+    def encode(self, x, domain_index=None):
         """ Pooled encoder output after the shared hidden layers (the shared representation). """
-        return self.dense_layers(masked_mean(self.bgc_mlm(x), x))
+        return self.dense_layers(masked_mean(self.bgc_mlm(x, domain_index), x))
 
-    def forward(self, x):
-        shared = self.encode(x)
+    def forward(self, x, domain_index=None):
+        shared = self.encode(x, domain_index)
         return [head(shared) for head in self.heads]

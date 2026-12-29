@@ -8,4 +8,8 @@ joblib
 tqdm
 Bio
 matplotlib
+# ESM-2 domain sequence embeddings (--use_esm); AutoTokenizer/AutoModel load the checkpoint
+transformers
+# only needed for --esm_tuning lora, which imports it lazily
+# peft
 # rdkit

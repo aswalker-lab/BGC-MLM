@@ -22,9 +22,12 @@ from ..models.factory import (
         cosine_distance_matrix
     )
 from ..models.architecture import BGC_MLM, MLM
+from ..models.esm_encoder import (build_domain_encoder, check_tuning_mode, LiveESMDomainEncoder,
+                                  DEFAULT_ESM_MODEL)
 from ..data.wrappers import (MLMTokenIdDataset, batch_padding_collate, augmented_random_split,
                             check_reverse_prob, DEFAULT_REVERSE_PROB)
-from ..data.loading import load_token_id_matrix
+from ..data.loading import (load_token_id_matrix, load_domain_sequences, load_domain_pfam_ids,
+                           require_domain_sequence_tables)
 from ..utils import arg_parse
 
 
@@ -61,29 +64,64 @@ class BaseLightningModule(pl.LightningModule):
         weight_decay=0.01,
         betas=(0.9, 0.999),
         warmup_fraction=0.06,
+        esm_lr=None,
     ):
         super().__init__()
         if lr <= 0:
             raise ValueError(f"Learning rate must be > 0, got {lr}")
         if not 0 <= warmup_fraction < 1:
             raise ValueError(f"warmup_fraction must be in [0, 1), got {warmup_fraction}")
+        if esm_lr is not None and esm_lr <= 0:
+            raise ValueError(f"esm_lr must be > 0, got {esm_lr}")
         self.model = model
         self.lr = lr
         self.weight_decay = weight_decay
         self.betas = betas
         self.warmup_fraction = warmup_fraction
+        self.esm_lr = esm_lr
         self.save_hyperparameters(ignore=['model'])
 
-    def forward(self, x):
-        return self.model(x)
+    def forward(self, x, domain_index=None):
+        return self.model(x, domain_index)
+
+    def esm_param_group(self):
+        """
+        (esm_params, group) splitting ESM's own trainable parameters off into their own
+        group at self.esm_lr, or ([], None) when the model has no live ESM encoder.
+
+        ESM is pretrained, so it needs a much smaller peak learning rate than the
+        randomly initialized BGC transformer: at the main rate the first warmup steps
+        would overwrite what it already knows about protein sequences. The schedule's
+        warmup and cosine factor multiplies every group, so ESM follows the same shape at
+        a lower peak. The projection into d_model, the learned token embeddings and the
+        layer-mix weights are new parameters and stay at the main rate (see
+        DomainEmbedding.esm_parameters).
+        """
+        embedding = getattr(getattr(self.model, "bgc_mlm", None), "embedding", None)
+        if embedding is None or not hasattr(embedding, "esm_parameters"):
+            return [], None
+        esm_params = embedding.esm_parameters()
+        if not esm_params:
+            return [], None
+        esm_lr = self.lr / 10.0 if self.esm_lr is None else self.esm_lr
+        print(f"ESM parameters: {sum(p.numel() for p in esm_params)} trainable at peak learning rate "
+              f"{esm_lr:g} ({'--esm_lr' if self.esm_lr is not None else 'default --lr / 10'}); "
+              f"the rest of the model at {self.lr:g}", flush=True)
+        return esm_params, {"params": esm_params, "lr": esm_lr}
 
     def optimizer_param_groups(self):
         """
         Parameter groups for AdamW. One group with every parameter at the peak learning
-        rate; a subclass can split the parameters into groups with their own lr (see
-        BGCMultiTaskLightningModule, which gives each task's head its own).
+        rate, plus a separate group for a live ESM encoder's own parameters at the
+        smaller --esm_lr. A subclass can split the parameters further (see
+        BGCMultiTaskLightningModule, which gives each task's head its own group).
         """
-        return [{"params": list(self.model.parameters())}]
+        esm_params, esm_group = self.esm_param_group()
+        if esm_group is None:
+            return [{"params": list(self.model.parameters())}]
+        esm_ids = {id(p) for p in esm_params}
+        rest = [p for p in self.model.parameters() if id(p) not in esm_ids]
+        return [{"params": rest}, esm_group]
 
     def configure_optimizers(self):
         optimizer = AdamW(
@@ -117,8 +155,8 @@ class MLMLightningModule(BaseLightningModule):
         self.vocab_size = vocab_size
 
     def training_step(self, batch, batch_idx):
-        # batch is a dict
-        mask_lm_output = self.model.forward(batch["bert_input"])
+        # batch is a dict; domain_index is absent unless the run uses the ESM encodings
+        mask_lm_output = self.model.forward(batch["bert_input"], batch.get("domain_index"))
         mask_loss = self.criterion(
             mask_lm_output.transpose(1, 2), batch["bert_label"]
         )
@@ -126,7 +164,7 @@ class MLMLightningModule(BaseLightningModule):
         return mask_loss
 
     def validation_step(self, batch, batch_idx):
-        mask_lm_output = self.model.forward(batch["bert_input"])
+        mask_lm_output = self.model.forward(batch["bert_input"], batch.get("domain_index"))
         mask_loss = self.criterion(
             mask_lm_output.transpose(1, 2), batch["bert_label"]
         )
@@ -176,19 +214,19 @@ class BGCMultiLabelLightningModule(BaseLightningModule):
         self.criterion = torch.nn.BCEWithLogitsLoss(pos_weight=self.pos_weights)
 
     def training_step(self, batch, batch_idx):
-        model_output = self.model.forward(batch["bert_input"])
+        model_output = self.model.forward(batch["bert_input"], batch.get("domain_index"))
         loss = self.criterion(model_output, batch["classification_label"].float())
         self.log("train_loss", loss, prog_bar=True)
         return loss
 
     def validation_step(self, batch, batch_idx):
-        model_output = self.model.forward(batch["bert_input"])
+        model_output = self.model.forward(batch["bert_input"], batch.get("domain_index"))
         loss = self.criterion(model_output, batch["classification_label"].float())
         self.log("val_loss", loss, prog_bar=True)
         return loss
 
     def predict_step(self, batch, batch_idx):
-        predictions = self.model.forward(batch["bert_input"])
+        predictions = self.model.forward(batch["bert_input"], batch.get("domain_index"))
         return torch.sigmoid(predictions)
 
 
@@ -203,7 +241,7 @@ class BGCRegressionLightningModule(BaseLightningModule):
         self.criterion = torch.nn.MSELoss()
 
     def _loss(self, batch):
-        model_output = self.model.forward(batch["bert_input"])
+        model_output = self.model.forward(batch["bert_input"], batch.get("domain_index"))
         return self.criterion(model_output, self.model.scale(batch["regression_value"].float()))
 
     def training_step(self, batch, batch_idx):
@@ -218,7 +256,7 @@ class BGCRegressionLightningModule(BaseLightningModule):
 
     def predict_step(self, batch, batch_idx):
         # original units
-        return self.model.unscale(self.model.forward(batch["bert_input"]))
+        return self.model.unscale(self.model.forward(batch["bert_input"], batch.get("domain_index")))
 
 
 class BGCMultiTaskLightningModule(BaseLightningModule):
@@ -296,8 +334,12 @@ class BGCMultiTaskLightningModule(BaseLightningModule):
                   f"(head_lr_scale {scale:g} of the peak {self.lr:g})", flush=True)
         if not scaled_groups:
             return super().optimizer_param_groups()
-        rest = [param for param in self.model.parameters() if id(param) not in scaled_ids]
-        return [{"params": rest}] + scaled_groups
+        # A live ESM encoder keeps its own, smaller peak rate alongside the scaled heads
+        esm_params, esm_group = self.esm_param_group()
+        excluded = set(scaled_ids) | {id(p) for p in esm_params}
+        rest = [param for param in self.model.parameters() if id(param) not in excluded]
+        groups = [{"params": rest}] + scaled_groups
+        return groups + [esm_group] if esm_group is not None else groups
 
     def _log_if_attached(self, name, value, **kwargs):
         """ self.log() only works while the module is attached to a trainer (the tests
@@ -330,7 +372,7 @@ class BGCMultiTaskLightningModule(BaseLightningModule):
         return (per_element * mask).sum() / count  # mean over the labeled elements only
 
     def _loss(self, batch, stage):
-        outputs = self.model.forward(batch["bert_input"])
+        outputs = self.model.forward(batch["bert_input"], batch.get("domain_index"))
         total, present = None, 0
         for task_index, spec in enumerate(self.task_specs):
             loss = self.task_loss(task_index, outputs[task_index], batch)
@@ -386,16 +428,17 @@ class BGCMultiTaskLightningModule(BaseLightningModule):
 
     def predict_step(self, batch, batch_idx):
         """ Per task: regression in original units, multilabel sigmoid, multiclass softmax. """
-        return multitask_predictions(self.model, batch["bert_input"], self.task_specs)
+        return multitask_predictions(self.model, batch["bert_input"], self.task_specs,
+                                    batch.get("domain_index"))
 
 
-def multitask_predictions(model, bert_input, task_specs):
+def multitask_predictions(model, bert_input, task_specs, domain_index=None):
     """
     Head outputs turned into predictions: regression in original units (unscaled),
     multilabel sigmoid probabilities, multiclass softmax probabilities.
     """
     predictions = []
-    for task_index, (spec, output) in enumerate(zip(task_specs, model.forward(bert_input))):
+    for task_index, (spec, output) in enumerate(zip(task_specs, model.forward(bert_input, domain_index))):
         if spec["type"] == "regression":
             predictions.append(model.unscale(task_index, output))
         elif spec["type"] == "multilabel":
@@ -486,13 +529,13 @@ class BGCMetricLightningModule(BaseLightningModule):
             raise ValueError(f"Unknown loss type: {self.loss_type}")
 
     def training_step(self, batch, batch_idx):
-        model_output = self.model.forward(batch["bert_input"])
+        model_output = self.model.forward(batch["bert_input"], batch.get("domain_index"))
         loss = self.loss_function(model_output, batch)
         self.log("train_loss", loss, prog_bar=True)
         return loss
 
     def validation_step(self, batch, batch_idx):
-        model_output = self.model.forward(batch["bert_input"])
+        model_output = self.model.forward(batch["bert_input"], batch.get("domain_index"))
         loss = self.loss_function(model_output, batch)
         self.log("val_loss", loss, prog_bar=True)
         return loss
@@ -697,6 +740,15 @@ class BGCTrainer:
         self.reverse_prob = check_reverse_prob(
             self.args_dict.get("reverse_prob", DEFAULT_REVERSE_PROB))
 
+        # Version 4: embed each PFAM domain from the ESM-2 encoding of its own sequence
+        # instead of a learned per-PFAM row (--use_esm)
+        self.use_esm = bool(self.args_dict.get("use_esm", False))
+        self.domain_encoder = None
+        self.domain_index = None     # (n_bgcs, max_bgc_length) int32 rows of seq_hashes, -1 = none
+        self.seq_hashes = None       # unique domain sequences, in index order
+        self.domain_sequences = None
+        self.domain_pfam_ids = None  # PFAM token of each unique sequence (random replacement)
+
         self.padded_bgcs = None  # (n_bgcs, max_bgc_length) int32 token indices, set by load_data()
         self.dataset = None
         self.eval_dataset = None  # same rows, never reversed: used for the validation split
@@ -711,18 +763,33 @@ class BGCTrainer:
         if self.token_list is None:
             raise ValueError("Token list is not initialized. Run load_data() first.")
 
+        if self.use_esm:
+            if self.domain_sequences is None:
+                raise ValueError("Domain sequences are not loaded. Run load_data() first.")
+            # Built here rather than in load_data so the ESM checkpoint is only downloaded
+            # once the data has been read without error
+            self.domain_encoder = build_domain_encoder(
+                self.args_dict, self.domain_sequences, self.seq_hashes)
+
         self.bgc_mlm_model = BGC_MLM(
             vocab_size=len(self.token_list),
             seq_len=self.max_bgc_length,
             d_model=self.args_dict["d_model"],
             n_layers=self.args_dict["n_layers"],
             heads=self.args_dict["heads"],
-            dropout=self.args_dict["dropout"]
+            dropout=self.args_dict["dropout"],
+            domain_encoder=self.domain_encoder,
+            projection_hidden=self.args_dict.get("projection_hidden", 0)
         )
 
         self.mlm = MLM(self.bgc_mlm_model, len(self.token_list))
         # Lightning moves the model to the selected device
-        print("Total Parameters:", sum([p.nelement() for p in self.mlm.parameters()]))
+        total = sum(p.nelement() for p in self.mlm.parameters())
+        trainable = sum(p.nelement() for p in self.mlm.parameters() if p.requires_grad)
+        print("Total Parameters:", total)
+        if total != trainable:
+            print(f"Trainable Parameters: {trainable} ({total - trainable} frozen, almost all of them "
+                  "ESM's)")
         
     def load_data(self):
         """
@@ -762,10 +829,27 @@ class BGCTrainer:
             + [t for t in pfam_tokens if t not in self.STRUCTURAL_TOKENS]
         )
 
+        # Version 4: the amino acid sequence of every unique domain, and the PFAM each one
+        # is annotated as. The index space of seq_hashes is what domain_index addresses and
+        # what the embedding cache is keyed by.
+        hash_index = None
+        if self.use_esm:
+            require_domain_sequence_tables(db_path)
+            self.seq_hashes, self.domain_sequences, hash_index = load_domain_sequences(db_path)
+            lengths = [len(s) for s in self.domain_sequences]
+            print(f"{len(self.seq_hashes)} unique domain sequences (length {min(lengths)}-{max(lengths)}, "
+                  f"mean {sum(lengths) / len(lengths):.1f})")
+            self.domain_pfam_ids = load_domain_pfam_ids(db_path, hash_index, self.token_list)
+
         # As in the original script: skip BGCs that do not fit in max_bgc_length with
         # CLS/SEP added, map tokens below the threshold to UNK, and pad. Stored as one
         # int32 array of token indices (see load_token_id_matrix).
-        self.padded_bgcs, n_loaded = load_token_id_matrix(db_path, self.token_list, self.max_bgc_length)
+        if self.use_esm:
+            self.padded_bgcs, n_loaded, self.domain_index = load_token_id_matrix(
+                db_path, self.token_list, self.max_bgc_length, hash_index=hash_index)
+        else:
+            self.padded_bgcs, n_loaded = load_token_id_matrix(
+                db_path, self.token_list, self.max_bgc_length)
 
         print(f"Successfully loaded {n_loaded} sequences from SQLite database.")
         if n_loaded == 0:
@@ -782,9 +866,13 @@ class BGCTrainer:
         # runs on the augmented dataset exactly as before, so the split itself is unchanged
         # for a given --seed (topKPrediction.py rebuilds it that way).
         self.dataset = MLMTokenIdDataset(self.padded_bgcs, self.token_list,
-                                         seq_len=self.max_bgc_length, reverse_prob=self.reverse_prob)
+                                         seq_len=self.max_bgc_length, reverse_prob=self.reverse_prob,
+                                         domain_index=self.domain_index,
+                                         domain_pfam_ids=self.domain_pfam_ids)
         self.eval_dataset = MLMTokenIdDataset(self.padded_bgcs, self.token_list,
-                                              seq_len=self.max_bgc_length, reverse_prob=0.0)
+                                              seq_len=self.max_bgc_length, reverse_prob=0.0,
+                                              domain_index=self.domain_index,
+                                              domain_pfam_ids=self.domain_pfam_ids)
         train_fraction = self.args_dict.get("train_fraction", 0.9)
         n_train = math.floor(train_fraction * len(self.dataset))
         self.train_set, self.val_set, _ = augmented_random_split(
@@ -797,6 +885,34 @@ class BGCTrainer:
         print("val len " + str(len(self.val_set)))
         print("vocab size " + str(len(self.token_list)))
         print([self.token_list[i] for i in self.padded_bgcs[0]])
+        if self.use_esm:
+            self.report_sequence_coverage()
+
+    def report_sequence_coverage(self):
+        """
+        How many of the loaded domain tokens actually have an ESM encoding.
+
+        A domain token with no sequence falls back to its learned PFAM embedding row,
+        which is trained on very little data, so a low coverage here means most of the
+        benefit of the ESM encodings is being lost. bgc_reprocessing_sequences.py leaves
+        seq_hash NULL when a PFAM_domain feature has neither a /translation qualifier nor
+        a translatable nucleotide span, and reports the same number when it builds the
+        database.
+        """
+        tokens = self.padded_bgcs
+        specials = {self.token_list.index(t) for t in ("PAD", "CLS", "SEP", "MASK")}
+        specials |= {self.token_list.index(t) for t in self.STRUCTURAL_TOKENS
+                     if t in self.token_list}
+        is_domain = ~np.isin(tokens, list(specials))
+        n_domains = int(is_domain.sum())
+        with_sequence = int(((self.domain_index >= 0) & is_domain).sum())
+        percent = 100.0 * with_sequence / max(n_domains, 1)
+        print(f"Domain tokens with an ESM sequence: {with_sequence} of {n_domains} ({percent:.2f}%); "
+              f"the rest fall back to their learned token embedding")
+        if percent < 50:
+            print("Warning: fewer than half of the domain tokens have a sequence. Check that this "
+                  "database was built by bgc_reprocessing_sequences.py from antiSMASH output with "
+                  "/translation qualifiers (it prints the same coverage when it is built).")
 
     def write_token_list(self):
         """ Same file name/format as the original script, read by the downstream scripts. """
@@ -841,7 +957,8 @@ class BGCTrainer:
             self.mlm,
             vocab_size=len(self.token_list),
             lr=arg_parse.PRETRAINING_LR if self.args_dict.get("lr") is None else self.args_dict["lr"],
-            warmup_fraction=self.args_dict.get("warmup_fraction", arg_parse.DEFAULT_WARMUP_FRACTION)
+            warmup_fraction=self.args_dict.get("warmup_fraction", arg_parse.DEFAULT_WARMUP_FRACTION),
+            esm_lr=self.args_dict.get("esm_lr")
         )
 
         self.loss_history = LossHistoryCallback(

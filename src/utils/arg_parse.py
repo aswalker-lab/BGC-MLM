@@ -90,8 +90,75 @@ ARGUMENT_MAP = {
                                      "Default 0.5; 0 disables the augmentation. Validation and test are never "
                                      "reversed"},
     "eval_minimal_output":  {"type": int, "default": 1, "help": "With --evaluate_only: if 1 (default), only append to the summary metrics file(s) (no plots, per-run metrics or prediction CSVs); 0 writes them all"},
-    
+
+    # ESM protein language model embeddings (Version 4). --use_esm turns them on; without
+    # it a run keeps the Version 3 learned token embeddings, one row per PFAM.
+    "use_esm":              {"action": "store_true",
+                             "help": "Embed each PFAM domain from the ESM-2 encoding of its own amino "
+                                     "acid sequence instead of a learned per-PFAM row. Needs a database "
+                                     "from bgc_reprocessing_sequences.py (DomainSequences/RegionDomains)"},
+    "esm_model":            {"type": str, "default": "esm2_t6_8M",
+                             "help": "ESM checkpoint: esm2_t6_8M (default), esm2_t12_35M, esm2_t30_150M, "
+                                     "esm2_t33_650M, esm2_t36_3B, or any HuggingFace ESM id"},
+    "esm_tuning":           {"type": str, "default": "frozen",
+                             "choices": ["frozen", "layer_mix", "bitfit", "ia3", "lora", "top_n", "full"],
+                             "help": "How much of ESM is trained: frozen (only the projection into "
+                                     "d_model), layer_mix (frozen, plus learned softmax weights over all "
+                                     "layer outputs), bitfit (bias terms only), ia3 (learned rescaling of "
+                                     "keys/values/FFN), lora (low-rank adapters, needs peft), top_n (the "
+                                     "top --esm_trainable_layers blocks), full (everything). frozen and "
+                                     "layer_mix can read the precomputed cache; the rest run ESM in the "
+                                     "training graph"},
+    "esm_mode":             {"type": str, "default": "auto", "choices": ["auto", "cached", "live"],
+                             "help": "cached reads precomputed vectors from --esm_cache (fast, ESM never "
+                                     "runs); live runs ESM in the training graph. auto (default) picks "
+                                     "cached for --esm_tuning frozen/layer_mix and live otherwise. "
+                                     "--esm_mode live --esm_tuning frozen checks the two agree"},
+    "esm_cache":            {"type": str, "default": None,
+                             "help": "The .npz written by scripts/precompute_esm_embeddings.py, used by "
+                                     "--esm_mode cached"},
+    "esm_trainable_layers": {"type": int, "default": 0,
+                             "help": "With --esm_tuning top_n: how many of ESM's top transformer blocks "
+                                     "to unfreeze (0 freezes all, -1 unfreezes the whole stack)"},
+    "esm_pooling":          {"type": str, "default": "mean", "choices": ["mean", "cls", "max"],
+                             "help": "How ESM's per-residue outputs become one vector per domain: mean "
+                                     "(default, over the amino acids only), cls or max"},
+    "esm_max_length":       {"type": int, "default": 1024,
+                             "help": "Domain sequences longer than this are truncated (default 1024)"},
+    "esm_encode_batch_size": {"type": int, "default": 64,
+                             "help": "Unique sequences encoded per ESM forward pass in --esm_mode live "
+                                     "(default 64)"},
+    "esm_lr":               {"type": float, "default": None,
+                             "help": "Peak learning rate for ESM's own parameters, which are pretrained "
+                                     "and need a much smaller rate than the randomly initialized BGC "
+                                     "transformer. Default: --lr / 10. The projection, the token "
+                                     "embeddings and the layer-mix weights stay at --lr"},
+    "projection_hidden":    {"type": int, "default": 0,
+                             "help": "Width of a hidden layer in the ESM-to-d_model projection (0, the "
+                                     "default, makes it a single linear layer)"},
+    "lora_rank":            {"type": int, "default": 8, "help": "With --esm_tuning lora: adapter rank (default 8)"},
+    "lora_alpha":           {"type": int, "default": 16, "help": "With --esm_tuning lora: adapter alpha (default 16)"},
+    "lora_dropout":         {"type": float, "default": 0.05, "help": "With --esm_tuning lora: adapter dropout (default 0.05)"},
+
 }
+
+# Arguments shared by every script that can build an ESM domain encoder (Version 4)
+ESM_ARGS = [
+    "--use_esm",
+    "--esm_model",
+    "--esm_tuning",
+    "--esm_mode",
+    "--esm_cache",
+    "--esm_trainable_layers",
+    "--esm_pooling",
+    "--esm_max_length",
+    "--esm_encode_batch_size",
+    "--esm_lr",
+    "--projection_hidden",
+    "--lora_rank",
+    "--lora_alpha",
+    "--lora_dropout",
+]
 
 # Script to arguments mapping, adding '--' makes argument optional
 SCRIPT_ARGS_MAP = {
@@ -291,7 +358,7 @@ SCRIPT_ARGS_MAP = {
         "--reverse_prob",
         "--lr",
         "--warmup_fraction",
-    ],
+    ] + ESM_ARGS,
     "run_classification": [
         "model_name",
         "unknown_threshold",
@@ -503,7 +570,53 @@ def parse_args(script_name, args_list=None, debug=False) -> argparse.Namespace:
     for layers_arg in ("shared_hidden_layers", "head_hidden_layers"):
         if getattr(args, layers_arg, 0) < 0:
             parser.error(f"--{layers_arg} must be >= 0, got {getattr(args, layers_arg)}")
+    _check_esm_args(args, parser)
     return args
+
+
+def _check_esm_args(args, parser):
+    """
+    Validates the Version 4 ESM settings, before any data is loaded or any checkpoint is
+    downloaded. The combination of --esm_tuning and --esm_mode is checked by
+    src.models.esm_encoder.check_tuning_mode, which also resolves "auto"; it is imported
+    here rather than at module level so arg_parse keeps working without torch installed.
+    """
+    if not getattr(args, "use_esm", False):
+        # The other --esm_* values are inert without --use_esm; warn rather than fail, so
+        # a run that forgot the flag is not silently a Version 3 run
+        if getattr(args, "esm_cache", None) is not None:
+            print("Warning: --esm_cache was given without --use_esm, so the ESM embeddings are NOT "
+                  "used and the run keeps the learned per-PFAM token embeddings.")
+        return
+
+    if getattr(args, "esm_lr", None) is not None and args.esm_lr <= 0:
+        parser.error(f"--esm_lr must be > 0, got {args.esm_lr}")
+    if getattr(args, "projection_hidden", 0) < 0:
+        parser.error(f"--projection_hidden must be >= 0, got {args.projection_hidden}")
+    if getattr(args, "esm_max_length", 1) < 3:
+        parser.error(f"--esm_max_length must be at least 3 (<cls>, one residue, <eos>), "
+                     f"got {args.esm_max_length}")
+    if getattr(args, "esm_encode_batch_size", 1) < 1:
+        parser.error(f"--esm_encode_batch_size must be >= 1, got {args.esm_encode_batch_size}")
+    if getattr(args, "lora_rank", 1) < 1:
+        parser.error(f"--lora_rank must be >= 1, got {args.lora_rank}")
+
+    try:
+        from ..models.esm_encoder import check_tuning_mode
+    except ImportError:
+        return  # torch is not installed; the run itself will fail with a clearer message
+    try:
+        mode = check_tuning_mode(args.esm_tuning, args.esm_mode)
+    except ValueError as e:
+        parser.error(str(e))
+    if mode == "cached" and not getattr(args, "esm_cache", None):
+        parser.error(
+            f"--esm_tuning {args.esm_tuning} runs from precomputed vectors, so it needs --esm_cache "
+            "<file>: build one with scripts/precompute_esm_embeddings.py, or pass --esm_mode live to "
+            "run ESM during training instead.")
+    if args.esm_tuning == "top_n" and args.esm_trainable_layers == 0:
+        print("Warning: --esm_tuning top_n with --esm_trainable_layers 0 leaves every ESM block frozen, "
+              "which is the same as --esm_tuning frozen but without the embedding cache.")
 
 
 if __name__ == "__main__":

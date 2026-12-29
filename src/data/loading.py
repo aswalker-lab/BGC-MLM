@@ -41,7 +41,7 @@ def _pad(encoded, max_bgc_length):
     return padded_bgcs
 
 
-def load_token_id_matrix(db_path, token_list, max_bgc_length):
+def load_token_id_matrix(db_path, token_list, max_bgc_length, hash_index=None):
     """
     Reads RegionSequences.tokenized_sequence from a database created by
     bgc_reprocessing.py and encodes each BGC as token indices (as in the
@@ -56,34 +56,221 @@ def load_token_id_matrix(db_path, token_list, max_bgc_length):
         db_path (str): Path to the SQLite database.
         token_list (list): Vocabulary; must contain PAD (index 0), CLS, SEP, UNK.
         max_bgc_length (int): Sequence length including CLS/SEP.
+        hash_index (dict or None): seq_hash -> row index from load_domain_sequences. When
+            given, a matching matrix of domain-sequence indices is built alongside the
+            tokens (Version 4, the ESM encodings); the database must then have the
+            RegionDomains table. None keeps the Version 3 behaviour.
 
     Returns:
         padded_bgcs (np.ndarray): int32 array (n_bgcs, max_bgc_length).
         n_loaded (int): Number of non-empty sequences read (before the length filter).
+        domain_index (np.ndarray or None): int32 (n_bgcs, max_bgc_length) with the row of
+            each position's domain sequence and NO_SEQUENCE (-1) elsewhere; None when
+            hash_index is None. Only returned in that case -- see the two-value unpacking
+            kept for Version 3 callers below.
     """
     if not os.path.isfile(db_path):
         raise FileNotFoundError(f"Database not found: {db_path}")
     encode = _token_encoder(token_list, max_bgc_length)
+    with_domains = hash_index is not None
+    if with_domains:
+        require_domain_sequence_tables(db_path)
 
     n_loaded = 0
-    encoded = []
+    encoded, domain_rows = [], []
     try:
         with closing(sqlite3.connect(db_path)) as conn:
-            cursor = conn.execute(
-                "SELECT tokenized_sequence FROM RegionSequences "
-                "WHERE tokenized_sequence IS NOT NULL AND tokenized_sequence != ''"
+            # The domain rows are matched to regions by a merge join on region id: both
+            # sides are read in ascending id as single ordered streams, so neither table
+            # is ever held in memory whole.
+            domain_stream = _region_domain_rows(conn) if with_domains else iter(())
+            pending = next(domain_stream, None)
+
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT id, tokenized_sequence FROM RegionSequences "
+                "WHERE tokenized_sequence IS NOT NULL AND tokenized_sequence != '' ORDER BY id"
             )
-            for (tokenized_seq,) in cursor:
+            for row_id, tokenized_seq in cursor:
+                domains = {}
+                if with_domains:
+                    while pending is not None and pending[0] < row_id:
+                        pending = next(domain_stream, None)  # a region that was filtered out
+                    if pending is not None and pending[0] == row_id:
+                        domains = pending[1]
+                        pending = next(domain_stream, None)
+
                 n_tokens, ids = encode(tokenized_seq)
                 if n_tokens == 0:
                     continue
                 n_loaded += 1
-                if ids is not None:
-                    encoded.append(ids)
+                if ids is None:
+                    continue
+                encoded.append(ids)
+                if with_domains:
+                    domain_rows.append(_domain_index_row(domains, hash_index, n_tokens, max_bgc_length))
     except sqlite3.Error as e:
         raise RuntimeError(f"Failed to load data from SQLite database {db_path}: {e}") from e
 
-    return _pad(encoded, max_bgc_length), n_loaded
+    padded_bgcs = _pad(encoded, max_bgc_length)
+    if not with_domains:
+        return padded_bgcs, n_loaded
+    domain_index = (np.stack(domain_rows) if domain_rows
+                    else np.full((0, max_bgc_length), NO_SEQUENCE, dtype=np.int32))
+    return padded_bgcs, n_loaded, domain_index
+
+
+# ---------------------------------------------------------------------------
+# Domain sequences for the ESM encodings (Version 4)
+# ---------------------------------------------------------------------------
+
+# A token position with no domain sequence: a special or structural token, a domain the
+# database has no sequence for, or (after masking) a position whose sequence is hidden.
+NO_SEQUENCE = -1
+
+
+def has_domain_sequence_tables(db_path):
+    """
+    True when the database has the DomainSequences and RegionDomains tables, i.e. it was
+    built by bgc_reprocessing_sequences.py rather than bgc_reprocessing.py. The ESM
+    encodings need both.
+    """
+    if not os.path.isfile(db_path):
+        raise FileNotFoundError(f"Database not found: {db_path}")
+    with closing(sqlite3.connect(db_path)) as conn:
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+    return {"DomainSequences", "RegionDomains"} <= tables
+
+
+def require_domain_sequence_tables(db_path):
+    """ has_domain_sequence_tables, with an error that says how to fix it. """
+    if not has_domain_sequence_tables(db_path):
+        raise ValueError(
+            f"{db_path} has no DomainSequences/RegionDomains tables, so the amino acid sequence of "
+            "each PFAM domain is not available and the ESM encodings cannot be built. This database "
+            "was made by bgc_reprocessing.py; rebuild it with bgc_reprocessing_sequences.py, which "
+            "writes the same tables plus the domain sequences (see database_schema.md).")
+
+
+def load_domain_sequences(db_path):
+    """
+    Reads DomainSequences: the amino acid sequence of every unique PFAM domain in the
+    database, deduplicated by hash (bgc_reprocessing_sequences.py).
+
+    The row order defines the index space used everywhere else: the domain_index arrays
+    returned by load_token_id_matrix point into it, the live ESM encoder takes a sequence
+    from it, and the embedding cache stores its rows in the same order. Ordering by
+    seq_hash makes that mapping deterministic, so a cache built on one run matches the
+    next one.
+
+    Returns:
+        seq_hashes (list): seq_hash of each row, in index order
+        sequences (list): the amino acid sequence of each row
+        hash_index (dict): seq_hash -> row index
+    """
+    require_domain_sequence_tables(db_path)
+    seq_hashes, sequences = [], []
+    try:
+        with closing(sqlite3.connect(db_path)) as conn:
+            for seq_hash, sequence in conn.execute(
+                "SELECT seq_hash, sequence FROM DomainSequences "
+                "WHERE sequence IS NOT NULL AND sequence != '' ORDER BY seq_hash"
+            ):
+                seq_hashes.append(seq_hash)
+                sequences.append(sequence)
+    except sqlite3.Error as e:
+        raise RuntimeError(f"Failed to read DomainSequences from {db_path}: {e}") from e
+
+    if not seq_hashes:
+        raise ValueError(f"{db_path} has no domain sequences in DomainSequences.")
+    return seq_hashes, sequences, {h: i for i, h in enumerate(seq_hashes)}
+
+
+def load_domain_pfam_ids(db_path, hash_index, token_list):
+    """
+    The PFAM token index that goes with each unique domain sequence, for the random
+    replacement branch of MLM masking.
+
+    When masking replaces a token with a random one, the replacement has to be a
+    well-formed domain: both its PFAM token and its sequence embedding, and the two must
+    agree. This gives the dataset a pool of real (sequence, PFAM) pairs to draw from, so
+    a random replacement is a genuine "a different domain sits here" rather than a PFAM
+    token with no sequence (a combination the model otherwise never sees).
+
+    A sequence annotated as more than one PFAM across regions (possible, though rare)
+    takes its most frequent annotation.
+
+    Returns:
+        pfam_ids (np.ndarray): int32, one PFAM token index per row of hash_index; the
+            index of UNK for a sequence whose PFAM is below the vocabulary threshold.
+    """
+    require_domain_sequence_tables(db_path)
+    token_to_id = {t: i for i, t in enumerate(token_list)}
+    unk_id = token_to_id["UNK"]
+
+    counts = {}
+    try:
+        with closing(sqlite3.connect(db_path)) as conn:
+            for seq_hash, pfam, n in conn.execute(
+                "SELECT seq_hash, pfam, COUNT(*) FROM RegionDomains "
+                "WHERE seq_hash IS NOT NULL GROUP BY seq_hash, pfam"
+            ):
+                index = hash_index.get(seq_hash)
+                if index is None:
+                    continue
+                best = counts.get(index)
+                if best is None or n > best[1]:
+                    counts[index] = (token_to_id.get(pfam, unk_id), n)
+    except sqlite3.Error as e:
+        raise RuntimeError(f"Failed to read RegionDomains from {db_path}: {e}") from e
+
+    pfam_ids = np.full(len(hash_index), unk_id, dtype=np.int32)
+    for index, (token_id, _) in counts.items():
+        pfam_ids[index] = token_id
+    return pfam_ids
+
+
+def _region_domain_rows(conn):
+    """
+    Yields (region_id, {token_index: seq_hash}) for every region that has domain rows,
+    in ascending region_id, reading RegionDomains as one ordered stream.
+
+    Grouping while streaming keeps only one region's domains in memory at a time, so a
+    database with millions of domain rows does not have to be read into a dict first.
+    """
+    current_id, current = None, {}
+    for region_id, token_index, seq_hash in conn.execute(
+        "SELECT region_id, token_index, seq_hash FROM RegionDomains "
+        "WHERE seq_hash IS NOT NULL ORDER BY region_id, token_index"
+    ):
+        if region_id != current_id:
+            if current_id is not None:
+                yield current_id, current
+            current_id, current = region_id, {}
+        current[token_index] = seq_hash
+    if current_id is not None:
+        yield current_id, current
+
+
+def _domain_index_row(domains, hash_index, n_tokens, max_bgc_length):
+    """
+    The domain_index row for one BGC: NO_SEQUENCE everywhere except at the positions of
+    domain tokens whose sequence the database has.
+
+    domains maps token_index (the position in tokenized_sequence.split(", ")) to
+    seq_hash. The encoded row is CLS + tokens + SEP, so token_index i sits at position
+    i + 1. Positions past the BGC's SEP stay NO_SEQUENCE, as do the structural tokens
+    <gene>/<short-gap>/<long-gap>, which have no RegionDomains row at all.
+    """
+    row = np.full(max_bgc_length, NO_SEQUENCE, dtype=np.int32)
+    for token_index, seq_hash in domains.items():
+        if not 0 <= token_index < n_tokens:
+            continue  # a row that does not line up with this region's tokens
+        index = hash_index.get(seq_hash)
+        if index is not None:
+            row[token_index + 1] = index
+    return row
 
 
 def bgc_name_candidates(row_id, refseq_assembly, locus, region):
@@ -112,7 +299,8 @@ def bgc_name_candidates(row_id, refseq_assembly, locus, region):
     return names
 
 
-def load_labeled_token_id_matrix(db_path, token_list, max_bgc_length, labels, allowed_names=None):
+def load_labeled_token_id_matrix(db_path, token_list, max_bgc_length, labels, allowed_names=None,
+                                 hash_index=None):
     """
     Loads the BGCs that have labels (classification/regression tasks), encoded exactly
     as for pretraining (see load_token_id_matrix).
@@ -126,27 +314,51 @@ def load_labeled_token_id_matrix(db_path, token_list, max_bgc_length, labels, al
     Args:
         labels (dict): bgc_id -> label list (from parse_classification_file etc.)
         allowed_names (set or None): restrict to these bgc_ids.
+        hash_index (dict or None): seq_hash -> row index from load_domain_sequences. When
+            given, a matching matrix of domain-sequence indices is returned as a fourth
+            value (Version 4, the ESM encodings); None keeps the Version 3 behaviour and
+            the three-value return.
 
     Returns:
         padded_bgcs (np.ndarray): int32 (n_bgcs, max_bgc_length)
         bgc_names (list): label ID of each row of padded_bgcs
         stats (dict): matched / too_long / duplicate_matches / unmatched_labels counts
+        domain_index (np.ndarray): int32 (n_bgcs, max_bgc_length), only when hash_index
+            is given
     """
     if not os.path.isfile(db_path):
         raise FileNotFoundError(f"Database not found: {db_path}")
     encode = _token_encoder(token_list, max_bgc_length)
     wanted = set(labels) if allowed_names is None else set(labels) & set(allowed_names)
+    with_domains = hash_index is not None
+    if with_domains:
+        require_domain_sequence_tables(db_path)
 
     used = set()
-    encoded, bgc_names = [], []
+    encoded, bgc_names, domain_rows = [], [], []
     stats = {"matched": 0, "too_long": 0, "duplicate_matches": 0}
     try:
         with closing(sqlite3.connect(db_path)) as conn:
-            cursor = conn.execute(
+            # Merge join on region id, as in load_token_id_matrix; most regions are
+            # skipped here (only labeled ones are kept), so the domain stream is simply
+            # advanced past them.
+            domain_stream = _region_domain_rows(conn) if with_domains else iter(())
+            pending = next(domain_stream, None)
+
+            cursor = conn.cursor()
+            cursor.execute(
                 "SELECT id, refseq_assembly, locus, region, tokenized_sequence FROM RegionSequences "
                 "WHERE tokenized_sequence IS NOT NULL AND tokenized_sequence != '' ORDER BY id"
             )
             for row_id, refseq, locus, region, tokenized_seq in cursor:
+                domains = {}
+                if with_domains:
+                    while pending is not None and pending[0] < row_id:
+                        pending = next(domain_stream, None)
+                    if pending is not None and pending[0] == row_id:
+                        domains = pending[1]
+                        pending = next(domain_stream, None)
+
                 name = next((n for n in bgc_name_candidates(row_id, refseq, locus, region) if n in wanted), None)
                 if name is None:
                     continue
@@ -163,11 +375,18 @@ def load_labeled_token_id_matrix(db_path, token_list, max_bgc_length, labels, al
                     continue
                 encoded.append(ids)
                 bgc_names.append(name)
+                if with_domains:
+                    domain_rows.append(_domain_index_row(domains, hash_index, n_tokens, max_bgc_length))
     except sqlite3.Error as e:
         raise RuntimeError(f"Failed to load data from SQLite database {db_path}: {e}") from e
 
     stats["unmatched_labels"] = len(wanted - used)
-    return _pad(encoded, max_bgc_length), bgc_names, stats
+    padded_bgcs = _pad(encoded, max_bgc_length)
+    if not with_domains:
+        return padded_bgcs, bgc_names, stats
+    domain_index = (np.stack(domain_rows) if domain_rows
+                    else np.full((0, max_bgc_length), NO_SEQUENCE, dtype=np.int32))
+    return padded_bgcs, bgc_names, stats, domain_index
 
 
 def load_token_list(db_path, unknown_threshold):
