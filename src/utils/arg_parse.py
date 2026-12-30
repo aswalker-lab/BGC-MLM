@@ -106,7 +106,9 @@ ARGUMENT_MAP = {
                                      "d_model), layer_mix (frozen, plus learned softmax weights over all "
                                      "layer outputs), bitfit (bias terms only), ia3 (learned rescaling of "
                                      "keys/values/FFN), lora (low-rank adapters, needs peft), top_n (the "
-                                     "top --esm_trainable_layers blocks), full (everything). frozen and "
+                                     "top --esm_trainable_layers blocks), full (everything). bitfit, ia3 "
+                                     "and lora can also be limited to the top --esm_trainable_layers "
+                                     "blocks to cut memory. frozen and "
                                      "layer_mix can read the precomputed cache; the rest run ESM in the "
                                      "training graph"},
     "esm_mode":             {"type": str, "default": "auto", "choices": ["auto", "cached", "live"],
@@ -118,8 +120,12 @@ ARGUMENT_MAP = {
                              "help": "The .npz written by scripts/precompute_esm_embeddings.py, used by "
                                      "--esm_mode cached"},
     "esm_trainable_layers": {"type": int, "default": 0,
-                             "help": "With --esm_tuning top_n: how many of ESM's top transformer blocks "
-                                     "to unfreeze (0 freezes all, -1 unfreezes the whole stack)"},
+                             "help": "How many of ESM's top transformer blocks the tuning touches. With "
+                                     "--esm_tuning top_n: how many to unfreeze (0 freezes all, -1 "
+                                     "unfreezes the whole stack). With bitfit/ia3/lora: restricts the "
+                                     "adapters to the top N blocks, which cuts peak memory because the "
+                                     "blocks below store no activations for the backward pass (0, the "
+                                     "default, adapts the whole stack)"},
     "esm_pooling":          {"type": str, "default": "mean", "choices": ["mean", "cls", "max"],
                              "help": "How ESM's per-residue outputs become one vector per domain: mean "
                                      "(default, over the amino acids only), cls or max"},

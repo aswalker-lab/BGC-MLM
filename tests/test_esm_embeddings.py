@@ -679,6 +679,52 @@ class TestTuningStrategies:
         # three wrapped projections per block: key, value and the FFN
         assert len(trainable) == 2 * 3
 
+    def test_bitfit_can_be_restricted_to_the_top_blocks(self):
+        """ The memory fix: nothing trainable below block n_layers - N. """
+        from src.models.esm_encoder import apply_tuning_strategy
+        model, description = apply_tuning_strategy(self._stub(n_layers=4), "bitfit",
+                                                   trainable_layers=2)
+        trainable = self._trainable_names(model)
+        assert trainable, "bitfit unfroze nothing"
+        assert all(name.endswith("bias") for name in trainable)
+        assert any(".layer.2." in name for name in trainable)
+        assert any(".layer.3." in name for name in trainable)
+        assert not any(".layer.0." in name or ".layer.1." in name for name in trainable)
+        assert "top 2 of 4 blocks" in description
+
+    def test_ia3_can_be_restricted_to_the_top_blocks(self):
+        from src.models.esm_encoder import apply_tuning_strategy
+        model, description = apply_tuning_strategy(self._stub(n_layers=4), "ia3",
+                                                   trainable_layers=1)
+        trainable = self._trainable_names(model)
+        # three wrapped projections, all in the last block
+        assert len(trainable) == 3
+        assert all("ia3_scale" in name and ".layer.3." in name for name in trainable)
+        assert "top 1 of 4 blocks" in description
+
+    @pytest.mark.parametrize("tuning", ["bitfit", "ia3"])
+    def test_restriction_beyond_the_stack_is_rejected(self, tuning):
+        from src.models.esm_encoder import apply_tuning_strategy
+        with pytest.raises(ValueError, match="only 4 transformer blocks"):
+            apply_tuning_strategy(self._stub(n_layers=4), tuning, trainable_layers=9)
+
+    @pytest.mark.parametrize("tuning", ["bitfit", "ia3"])
+    def test_zero_layers_still_means_the_whole_stack(self, tuning):
+        """ The default must keep the pre-restriction behaviour of these arms. """
+        from src.models.esm_encoder import apply_tuning_strategy
+        model, description = apply_tuning_strategy(self._stub(n_layers=3), tuning,
+                                                   trainable_layers=0)
+        assert any(".layer.0." in name for name in self._trainable_names(model))
+        assert "blocks," not in description
+
+    def test_unrestricted_bitfit_does_not_need_the_block_list(self):
+        """ bitfit works on a model whose encoder stack cannot be located. """
+        from src.models.esm_encoder import apply_tuning_strategy
+        bare = torch.nn.Module()
+        bare.thing = torch.nn.Linear(2, 2)
+        model, _ = apply_tuning_strategy(bare, "bitfit")
+        assert self._trainable_names(model) == {"thing.bias"}
+
     def test_ia3_scales_start_at_one_so_the_model_is_unchanged(self):
         from src.models.esm_encoder import IA3Linear
         base = torch.nn.Linear(4, 6)

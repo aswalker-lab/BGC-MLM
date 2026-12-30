@@ -49,6 +49,16 @@ Tuning strategies (--esm_tuning)
 Only frozen and layer_mix can run from the cache; the rest need the live encoder,
 because they put ESM in the gradient path (see check_tuning_mode).
 
+bitfit, ia3 and lora put trainable parameters in every block by default, so the
+activations of the WHOLE stack have to be kept for the backward pass and they are no
+cheaper in memory than full fine-tuning -- which is where the CUDA out-of-memory errors
+on the larger checkpoints come from. --esm_trainable_layers N restricts all three (as it
+already did top_n) to the top N blocks: with nothing trainable below block n_layers - N,
+autograd stores no activations for the blocks underneath and their backward pass never
+runs, so peak memory falls to about that of top_n with the same N while the adapters
+still cover the layers that matter most downstream. N <= 0 keeps the old whole-stack
+behaviour for these three arms.
+
 The gradient reaching ESM here is faint -- it travels back through a mean-pool over
 residues, a linear projection, the BGC transformer and a BGC-level MLM objective -- so
 the cheap arms are expected to be competitive with the expensive ones. ESM should also
@@ -261,6 +271,38 @@ def _set_requires_grad(module, value):
         param.requires_grad = value
 
 
+def _top_layer_indices(esm_model, trainable_layers):
+    """
+    The indices of the top --esm_trainable_layers transformer blocks, for the arms that
+    can be restricted to part of the stack (bitfit, ia3, lora), together with the total
+    number of blocks.
+
+    trainable_layers <= 0 means "the whole stack", which is the behaviour these arms had
+    before the restriction existed, so an existing command line is unchanged. It returns
+    (None, None) rather than every index, because bitfit and lora can work on a model
+    whose block list _esm_layers cannot find, and only the restricted path actually needs
+    it. A positive value keeps only the top N blocks, which is what makes these arms fit
+    in memory on a large checkpoint: a block below the lowest trainable parameter has
+    nothing that needs a gradient, so autograd stores no activations for it and its
+    backward pass never runs. With N small, the memory cost of bitfit/ia3/lora drops to
+    roughly that of --esm_tuning top_n with the same N.
+    """
+    if trainable_layers is None or trainable_layers <= 0:
+        return None, None
+    n_layers = len(_esm_layers(esm_model))
+    if trainable_layers > n_layers:
+        raise ValueError(f"--esm_trainable_layers {trainable_layers} but this ESM model has "
+                         f"only {n_layers} transformer blocks")
+    return list(range(n_layers - trainable_layers, n_layers)), n_layers
+
+
+def _layer_scope_note(indices, n_layers):
+    """ The " (top N of M blocks)" suffix the descriptions carry when restricted. """
+    if indices is None:
+        return ""
+    return f" (top {len(indices)} of {n_layers} blocks, {indices[0]}-{indices[-1]})"
+
+
 def apply_tuning_strategy(esm_model, tuning, trainable_layers=0, lora_rank=8,
                           lora_alpha=16, lora_dropout=0.05):
     """
@@ -271,6 +313,12 @@ def apply_tuning_strategy(esm_model, tuning, trainable_layers=0, lora_rank=8,
     Every arm starts from "all of ESM frozen" and then opens up only what it needs, so
     the arms differ in exactly one respect and stay comparable. layer_mix adds nothing
     here: its parameters live in the LayerMix module on the encoder, not in ESM.
+
+    --esm_trainable_layers restricts top_n, bitfit, ia3 and lora to the top N transformer
+    blocks (0, the default, means the whole stack for the three adapter arms and nothing
+    at all for top_n). Touching only the top of the stack is the fix for the CUDA
+    out-of-memory errors these arms otherwise hit on a large checkpoint, because the
+    blocks below the lowest trainable parameter then need no stored activations.
     """
     _set_requires_grad(esm_model, False)
 
@@ -300,25 +348,40 @@ def apply_tuning_strategy(esm_model, tuning, trainable_layers=0, lora_rank=8,
                            "trainable (+ the final LayerNorm)")
 
     if tuning == "bitfit":
+        indices, n_layers = _top_layer_indices(esm_model, trainable_layers)
+        if indices is None:
+            # the whole stack: the embeddings' and pooler's biases are included too
+            named = esm_model.named_parameters()
+        else:
+            # only the selected blocks; everything outside them stays frozen, which is
+            # what keeps the lower blocks out of the autograd graph
+            layers = _esm_layers(esm_model)
+            named = ((f"layer.{i}.{name}", param)
+                     for i in indices for name, param in layers[i].named_parameters())
         n_biases = 0
-        for name, param in esm_model.named_parameters():
+        for name, param in named:
             if name.endswith("bias"):
                 param.requires_grad = True
                 n_biases += param.numel()
         if n_biases == 0:
             raise ValueError("--esm_tuning bitfit found no bias parameters in the ESM model")
-        return esm_model, f"BitFit: {n_biases} bias parameters trainable, all weights frozen"
+        return esm_model, (f"BitFit: {n_biases} bias parameters trainable, all weights frozen"
+                           + _layer_scope_note(indices, n_layers))
 
     if tuning == "ia3":
+        indices, n_layers = _top_layer_indices(esm_model, trainable_layers)
+        layers = _esm_layers(esm_model)
         n_wrapped = 0
-        for layer in _esm_layers(esm_model):
+        for i in (range(len(layers)) if indices is None else indices):
+            layer = layers[i]
             attention = layer.attention.self
             attention.key = IA3Linear(attention.key)
             attention.value = IA3Linear(attention.value)
             layer.intermediate.dense = IA3Linear(layer.intermediate.dense)
             n_wrapped += 3
         # the scales were created after the global freeze, so they are already trainable
-        return esm_model, f"(IA)^3: learned rescaling on {n_wrapped} projections (keys, values, FFN)"
+        return esm_model, (f"(IA)^3: learned rescaling on {n_wrapped} projections "
+                           "(keys, values, FFN)" + _layer_scope_note(indices, n_layers))
 
     if tuning == "lora":
         try:
@@ -328,6 +391,12 @@ def apply_tuning_strategy(esm_model, tuning, trainable_layers=0, lora_rank=8,
                 "--esm_tuning lora needs the peft package (pip install peft). It is imported "
                 "only for this arm, so the other --esm_tuning values do not require it."
             ) from e
+        indices, n_layers = _top_layer_indices(esm_model, trainable_layers)
+        extra = {}
+        if indices is not None:
+            # peft reads the block index out of the module path, which for ESM is
+            # ...encoder.layer.<i>.attention.self.query, so the pattern is "layer"
+            extra = {"layers_to_transform": indices, "layers_pattern": "layer"}
         config = LoraConfig(
             r=lora_rank,
             lora_alpha=lora_alpha,
@@ -336,10 +405,12 @@ def apply_tuning_strategy(esm_model, tuning, trainable_layers=0, lora_rank=8,
             target_modules=["query", "key", "value"],
             # ESM is used here as a feature extractor, not for any of peft's task types
             task_type=None,
+            **extra,
         )
         esm_model = get_peft_model(esm_model, config)
         return esm_model, (f"LoRA adapters (rank {lora_rank}, alpha {lora_alpha}, dropout "
-                           f"{lora_dropout}) on the attention query/key/value projections")
+                           f"{lora_dropout}) on the attention query/key/value projections"
+                           + _layer_scope_note(indices, n_layers))
 
     raise ValueError(f"Unknown --esm_tuning {tuning!r}")
 
