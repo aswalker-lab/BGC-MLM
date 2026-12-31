@@ -535,6 +535,58 @@ class TestAmpDtype:
             resolve_amp_dtype("float8")
 
 
+class TestLoadEsmBackbone:
+    """
+    The pooling head must not be loaded: ESM-2 has no pretrained pooler, so it would be
+    randomly initialized, it is never read (pool_residues works on last_hidden_state),
+    and it breaks the by-name unfreezing of bitfit and full.
+    """
+
+    def test_add_pooling_layer_false_is_requested(self):
+        from src.models.esm_encoder import load_esm_backbone
+        seen = {}
+
+        class Auto:
+            @staticmethod
+            def from_pretrained(hf_id, **kwargs):
+                seen.update(kwargs, hf_id=hf_id)
+                return "model"
+
+        assert load_esm_backbone(Auto, "facebook/esm2_t6_8M_UR50D") == "model"
+        assert seen["add_pooling_layer"] is False
+
+    def test_a_model_class_refusing_the_argument_falls_back(self):
+        """ A non-ESM checkpoint still loads, with the pooler dropped afterwards. """
+        from src.models.esm_encoder import load_esm_backbone
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.pooler = torch.nn.Linear(4, 4)
+
+        class Auto:
+            @staticmethod
+            def from_pretrained(hf_id, **kwargs):
+                if kwargs:
+                    raise TypeError("unexpected keyword argument 'add_pooling_layer'")
+                return Model()
+
+        model = load_esm_backbone(Auto, "something/else")
+        assert model.pooler is None
+
+    def test_the_fallback_tolerates_a_model_with_no_pooler(self):
+        from src.models.esm_encoder import load_esm_backbone
+
+        class Auto:
+            @staticmethod
+            def from_pretrained(hf_id, **kwargs):
+                if kwargs:
+                    raise TypeError("nope")
+                return torch.nn.Linear(2, 2)
+
+        assert load_esm_backbone(Auto, "x") is not None
+
+
 class TestTokenTable:
     """
     The flat token-id store. It replaces a list of Python int lists, which at the ~730k
@@ -842,6 +894,24 @@ class TestTuningStrategies:
         bare.thing = torch.nn.Linear(2, 2)
         model, _ = apply_tuning_strategy(bare, "bitfit")
         assert self._trainable_names(model) == {"thing.bias"}
+
+    def test_bitfit_leaves_the_pooling_head_alone(self):
+        """
+        ESM-2 checkpoints carry no pooler weights, so transformers initializes
+        pooler.dense randomly, and nothing here reads pooler_output. Marking its bias
+        trainable would inflate the parameter count, give the optimizer a parameter whose
+        .grad is always None, and make DDP raise. load_esm_backbone normally removes the
+        pooler; bitfit must also not pick it up if some checkpoint keeps one.
+        """
+        from src.models.esm_encoder import apply_tuning_strategy
+        stub = self._stub(n_layers=2)
+        stub.pooler = torch.nn.Module()
+        stub.pooler.dense = torch.nn.Linear(8, 8)
+        model, _ = apply_tuning_strategy(stub, "bitfit")
+        trainable = self._trainable_names(model)
+        assert trainable, "bitfit unfroze nothing"
+        assert not any("pooler" in name for name in trainable), trainable
+        assert any(".layer.0." in name for name in trainable)
 
     def test_ia3_scales_start_at_one_so_the_model_is_unchanged(self):
         from src.models.esm_encoder import IA3Linear

@@ -271,6 +271,40 @@ class IA3Linear(torch.nn.Module):
 # Applying a tuning strategy to a live ESM model
 # ---------------------------------------------------------------------------
 
+def load_esm_backbone(auto_model, hf_id):
+    """
+    Loads an ESM checkpoint WITHOUT the pooling head.
+
+    AutoModel builds an EsmModel with add_pooling_layer=True by default, but the ESM-2
+    checkpoints carry no pooler weights, so transformers randomly initializes
+    pooler.dense and prints
+
+        Some weights of EsmModel were not initialized from the model checkpoint ...
+        and are newly initialized: ['pooler.dense.bias', 'pooler.dense.weight']
+        You should probably TRAIN this model on a down-stream task ...
+
+    Nothing here reads pooler_output -- a domain vector comes from pool_residues over
+    last_hidden_state -- so the pooler is dead weight in the forward pass. Left in place
+    it does real damage to --esm_tuning bitfit and full, which unfreeze by name: they
+    would mark the randomly initialized pooler.dense.bias trainable even though no
+    gradient can reach it, which inflates the reported trainable-parameter count, hands
+    the optimizer a parameter whose .grad is always None, and makes DistributedDataParallel
+    raise (it treats a parameter that requires grad but never receives one as an error
+    unless find_unused_parameters is set).
+
+    add_pooling_layer=False is the clean fix and also silences the warning. A checkpoint
+    whose model class does not accept that argument falls back to dropping the pooler
+    afterwards, which EsmModel.forward handles (it checks "self.pooler is not None").
+    """
+    try:
+        return auto_model.from_pretrained(hf_id, add_pooling_layer=False)
+    except TypeError:
+        model = auto_model.from_pretrained(hf_id)
+        if getattr(model, "pooler", None) is not None:
+            model.pooler = None
+        return model
+
+
 def _esm_encoder_module(esm_model):
     """
     The encoder stack of a HuggingFace ESM model.
@@ -378,8 +412,12 @@ def apply_tuning_strategy(esm_model, tuning, trainable_layers=0, lora_rank=8,
     if tuning == "bitfit":
         indices, n_layers = _top_layer_indices(esm_model, trainable_layers)
         if indices is None:
-            # the whole stack: the embeddings' and pooler's biases are included too
-            named = esm_model.named_parameters()
+            # The whole stack, embedding biases included. The pooling head is excluded:
+            # nothing here reads pooler_output, so its bias could never receive a
+            # gradient, and on an ESM-2 checkpoint it is randomly initialized anyway
+            # (see load_esm_backbone, which normally removes it before we get here).
+            named = ((name, param) for name, param in esm_model.named_parameters()
+                     if not name.startswith("pooler.") and ".pooler." not in name)
         else:
             # only the selected blocks; everything outside them stays frozen, which is
             # what keeps the lower blocks out of the autograd graph
@@ -581,7 +619,7 @@ class LiveESMDomainEncoder(DomainEncoderBase):
         # super().__init__(), and esm_dim is only known once the config is read
         hf_id, _ = resolve_esm_model(model_name)
         tokenizer = AutoTokenizer.from_pretrained(hf_id)
-        esm_model = AutoModel.from_pretrained(hf_id)
+        esm_model = load_esm_backbone(AutoModel, hf_id)
         hidden_size = esm_model.config.hidden_size
 
         super().__init__(esm_dim=hidden_size, n_sequences=len(sequences))
