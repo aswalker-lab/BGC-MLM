@@ -100,6 +100,12 @@ POOLING_MODES = ("mean", "cls", "max")
 
 ESM_MODES = ("auto", "cached", "live")
 
+# --esm_amp: the precision the ESM forward pass runs in on CUDA. ESM dominates the cost
+# of a live step, so this is the cheapest large speedup available; bf16 is preferred
+# where the GPU supports it because it has fp32's exponent range and so needs no loss
+# scaling, while fp16 is the fallback for older cards (pre-Ampere).
+AMP_MODES = ("off", "bf16", "fp16", "auto")
+
 
 def resolve_esm_model(name):
     """
@@ -113,6 +119,28 @@ def resolve_esm_model(name):
         return info["hf_id"], {"n_layers": info["n_layers"], "hidden_size": info["hidden_size"]}
     # An unknown name is passed to HuggingFace as-is, so new checkpoints need no edit here
     return name, {"n_layers": None, "hidden_size": None}
+
+
+def resolve_amp_dtype(mode):
+    """
+    The torch dtype for the ESM forward pass from an --esm_amp value, or None for fp32.
+
+    "auto" picks bf16 when the GPU supports it and fp16 otherwise, and falls back to
+    fp32 (None) when there is no CUDA device at all, so the same command line works on a
+    CPU box. The encoder also checks for CUDA before entering autocast, because autocast
+    on CPU would be a slowdown rather than a speedup.
+    """
+    if mode not in AMP_MODES:
+        raise ValueError(f"Unknown --esm_amp {mode!r}; expected one of {', '.join(AMP_MODES)}")
+    if mode == "off":
+        return None
+    if mode == "bf16":
+        return torch.bfloat16
+    if mode == "fp16":
+        return torch.float16
+    if not torch.cuda.is_available():
+        return None
+    return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
 
 def check_tuning_mode(tuning, mode):
@@ -426,6 +454,40 @@ def count_trainable(module):
 # Encoders
 # ---------------------------------------------------------------------------
 
+class TokenTable:
+    """
+    The token ids of every unique domain sequence, in one flat array.
+
+    table[i] is the ids of sequence i as a numpy array, so len() and torch.tensor() work
+    on it exactly as they did on the plain lists this replaces. A real database holds
+    ~700k sequences of ~160 residues; as Python lists of ints that is roughly a gigabyte
+    of per-object overhead, against ~120 MB flat.
+
+    The dtype is the smallest that fits the tokenizer's vocabulary, which for ESM (33
+    tokens) is uint8.
+    """
+    def __init__(self, rows, vocab_size=None):
+        lengths = np.fromiter((len(row) for row in rows), dtype=np.int64, count=len(rows))
+        self.offsets = np.zeros(len(rows) + 1, dtype=np.int64)
+        np.cumsum(lengths, out=self.offsets[1:])
+        flat = np.empty(int(self.offsets[-1]), dtype=np.int64)
+        for row, start, end in zip(rows, self.offsets[:-1], self.offsets[1:]):
+            flat[start:end] = row
+        highest = int(flat.max()) if flat.size else 0
+        if vocab_size is not None:
+            highest = max(highest, int(vocab_size) - 1)
+        self.flat = flat.astype(np.uint8 if highest < 256 else np.int32)
+
+    def __len__(self):
+        return len(self.offsets) - 1
+
+    def __getitem__(self, i):
+        return self.flat[self.offsets[i]:self.offsets[i + 1]]
+
+    def nbytes(self):
+        return self.flat.nbytes + self.offsets.nbytes
+
+
 class DomainEncoderBase(torch.nn.Module):
     """
     Turns indices into the table of unique domain sequences into one esm_dim vector each.
@@ -506,7 +568,8 @@ class LiveESMDomainEncoder(DomainEncoderBase):
     """
     def __init__(self, sequences, model_name=DEFAULT_ESM_MODEL, tuning="frozen",
                  trainable_layers=0, pooling="mean", max_length=1024,
-                 lora_rank=8, lora_alpha=16, lora_dropout=0.05, batch_size=64):
+                 lora_rank=8, lora_alpha=16, lora_dropout=0.05, batch_size=64,
+                 amp_dtype=None, sort_by_length=True):
         try:
             from transformers import AutoTokenizer, AutoModel
         except ImportError as e:
@@ -530,6 +593,16 @@ class LiveESMDomainEncoder(DomainEncoderBase):
         self.max_length = max_length
         self.encode_batch_size = batch_size
         self.tokenizer = tokenizer
+        self.amp_dtype = amp_dtype
+        self.sort_by_length = sort_by_length
+        # Token ids of every sequence, built once. ESM ships only a slow pure-Python
+        # tokenizer (there is no EsmTokenizerFast), so re-tokenizing the thousands of
+        # sequences a batch asks for on every single step was a large, entirely wasted
+        # CPU cost blocking the GPU: the ids of a sequence never change. Stored as plain
+        # lists of ints and padded per chunk in _run_esm.
+        self.token_ids = self._tokenize_all()
+        self.pad_token_id = (tokenizer.pad_token_id if tokenizer.pad_token_id is not None
+                             else 0)
 
         self.esm, description = apply_tuning_strategy(
             esm_model, tuning, trainable_layers=trainable_layers,
@@ -537,14 +610,46 @@ class LiveESMDomainEncoder(DomainEncoderBase):
         trainable, total = count_trainable(self.esm)
         print(f"ESM {hf_id}: {description}; {trainable} of {total} parameters trainable "
               f"({100.0 * trainable / max(total, 1):.3f}%)", flush=True)
+        precision = "fp32" if amp_dtype is None else str(amp_dtype).replace("torch.", "")
+        print(f"ESM forward: {precision}, chunks of {batch_size} sequences"
+              f"{', sorted by length' if sort_by_length else ''}, "
+              f"{len(self.token_ids)} sequences tokenized once at startup "
+              f"({self.token_ids.nbytes() / 1e6:.0f} MB of token ids)", flush=True)
 
         self.layer_mix = LayerMix(esm_model.config.num_hidden_layers + 1) if tuning == "layer_mix" else None
         # Nothing in ESM needs a gradient: skip building the graph through it entirely
         self.esm_frozen = trainable == 0
 
-    def _run_esm(self, sequences):
+    def _tokenize_all(self):
         """
-        Pooled ESM output of a list of amino acid sequences, in order.
+        Token ids of every unique domain sequence, tokenized once at construction.
+
+        Truncation to --esm_max_length is applied here, so it costs nothing per step.
+        The tokenizer is called in blocks rather than one sequence at a time only to keep
+        its Python overhead down.
+
+        The ids are returned as a TokenTable, which keeps them in ONE flat numpy array
+        with an offset per sequence rather than as a list of Python int lists. A real
+        database has on the order of 700k unique domain sequences at ~160 residues, where
+        a list of lists costs about a gigabyte of RAM in list and int-object overhead,
+        while the flat array is ~120 MB (the ESM vocabulary is far under 256 tokens, so
+        each id fits in a uint8) and slices faster.
+        """
+        rows = []
+        block = 1024
+        for start in range(0, len(self.sequences), block):
+            encoded = self.tokenizer(
+                self.sequences[start:start + block],
+                padding=False, truncation=True, max_length=self.max_length)
+            rows.extend(encoded["input_ids"])
+        return TokenTable(rows, vocab_size=len(self.tokenizer))
+
+    def _run_esm(self, rows):
+        """
+        Pooled ESM output of a list of token-id rows, in the order given.
+
+        The rows are padded here to the longest in this chunk, which is why encode_unique
+        groups sequences of similar length together.
 
         When nothing inside ESM is trainable its forward pass runs under torch.no_grad(),
         which saves building a graph through it. The pooling and the layer mix are
@@ -553,38 +658,78 @@ class LiveESMDomainEncoder(DomainEncoderBase):
         no_grad would silently detach them and train nothing. Hidden states coming out of
         a no_grad block are plain leaves, so the mix applied afterwards still gets its
         gradient.
+
+        The ESM forward also runs under autocast when --esm_amp asked for it. ESM is by
+        far the heaviest part of a live step, and bf16/fp16 roughly halves both its time
+        and its activation memory. The pooling and the mix stay in fp32, outside the
+        autocast block, because a mean over residues in low precision is where the error
+        would actually show.
         """
         device = next(self.parameters()).device
-        encoded = self.tokenizer(
-            sequences, return_tensors="pt", padding=True, truncation=True,
-            max_length=self.max_length)
-        encoded = {key: value.to(device) for key, value in encoded.items()}
+        width = max(len(row) for row in rows)
+        input_ids = torch.full((len(rows), width), self.pad_token_id, dtype=torch.long)
+        attention_mask = torch.zeros((len(rows), width), dtype=torch.long)
+        for i, row in enumerate(rows):
+            input_ids[i, :len(row)] = torch.as_tensor(np.asarray(row, dtype=np.int64))
+            attention_mask[i, :len(row)] = 1
+        input_ids = input_ids.to(device, non_blocking=True)
+        attention_mask = attention_mask.to(device, non_blocking=True)
 
         want_layers = self.layer_mix is not None
+
+        def forward():
+            if self.amp_dtype is not None and device.type == "cuda":
+                with torch.autocast("cuda", dtype=self.amp_dtype):
+                    return self.esm(input_ids=input_ids, attention_mask=attention_mask,
+                                    output_hidden_states=want_layers)
+            return self.esm(input_ids=input_ids, attention_mask=attention_mask,
+                            output_hidden_states=want_layers)
+
         if self.esm_frozen:
             with torch.no_grad():
-                output = self.esm(**encoded, output_hidden_states=want_layers)
+                output = forward()
         else:
-            output = self.esm(**encoded, output_hidden_states=want_layers)
+            output = forward()
 
         if want_layers:
             # hidden_states is the embedding output followed by every layer's output
             layers = torch.stack([
-                pool_residues(hidden, encoded["attention_mask"], self.pooling)
+                pool_residues(hidden.float(), attention_mask, self.pooling)
                 for hidden in output.hidden_states], dim=1)
             return self.layer_mix(layers)
-        return pool_residues(output.last_hidden_state, encoded["attention_mask"], self.pooling)
+        return pool_residues(output.last_hidden_state.float(), attention_mask, self.pooling)
 
     def encode_unique(self, indices):
-        sequences = [self.sequences[int(i)] for i in indices.detach().cpu()]
-        if not sequences:
+        order = [int(i) for i in indices.detach().cpu()]
+        if not order:
             device = next(self.parameters()).device
             return torch.zeros((0, self.esm_dim), device=device)
-        # A long sequence in a batch pads every other sequence up to its length, so the
-        # encoding is done in fixed-size chunks rather than all at once
-        return torch.cat([
-            self._run_esm(sequences[start:start + self.encode_batch_size])
-            for start in range(0, len(sequences), self.encode_batch_size)], dim=0)
+        rows = [self.token_ids[i] for i in order]
+
+        # A long sequence in a chunk pads every other sequence in it up to its length, so
+        # the encoding is done in fixed-size chunks rather than all at once. The indices
+        # arrive sorted by sequence id, which is unrelated to length, so a single long
+        # domain used to inflate a whole chunk of short ones. Sorting by length first
+        # puts similar lengths together and cuts the padded tokens ESM is asked to
+        # process -- typically a large fraction of them, at no cost in accuracy, since
+        # each sequence is padded and pooled independently. The results are scattered
+        # back into the requested order before returning, which encode_unique's contract
+        # requires.
+        if self.sort_by_length and len(rows) > self.encode_batch_size:
+            positions = sorted(range(len(rows)), key=lambda i: len(rows[i]))
+        else:
+            positions = list(range(len(rows)))
+
+        pooled = torch.cat([
+            self._run_esm([rows[i] for i in positions[start:start + self.encode_batch_size]])
+            for start in range(0, len(positions), self.encode_batch_size)], dim=0)
+
+        if positions != list(range(len(rows))):
+            inverse = torch.empty(len(positions), dtype=torch.long, device=pooled.device)
+            inverse[torch.tensor(positions, device=pooled.device)] = torch.arange(
+                len(positions), device=pooled.device)
+            pooled = pooled.index_select(0, inverse)
+        return pooled
 
 
 # ---------------------------------------------------------------------------
@@ -803,4 +948,6 @@ def build_domain_encoder(args, sequences, seq_hashes, cache_path=None):
         lora_alpha=args.get("lora_alpha", 16),
         lora_dropout=args.get("lora_dropout", 0.05),
         batch_size=args.get("esm_encode_batch_size", 64),
+        amp_dtype=resolve_amp_dtype(args.get("esm_amp", "off")),
+        sort_by_length=not args.get("esm_no_length_sort", False),
     )

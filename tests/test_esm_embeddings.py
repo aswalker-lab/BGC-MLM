@@ -510,6 +510,124 @@ class TestTuningMode:
             check_tuning_mode("frozen", "sideways")
 
 
+class TestAmpDtype:
+
+    def test_off_means_fp32(self):
+        from src.models.esm_encoder import resolve_amp_dtype
+        assert resolve_amp_dtype("off") is None
+
+    def test_explicit_dtypes(self):
+        from src.models.esm_encoder import resolve_amp_dtype
+        assert resolve_amp_dtype("bf16") is torch.bfloat16
+        assert resolve_amp_dtype("fp16") is torch.float16
+
+    def test_auto_falls_back_to_fp32_without_cuda(self):
+        """ The same command line has to work on a CPU box. """
+        from src.models.esm_encoder import resolve_amp_dtype
+        if torch.cuda.is_available():
+            assert resolve_amp_dtype("auto") in (torch.bfloat16, torch.float16)
+        else:
+            assert resolve_amp_dtype("auto") is None
+
+    def test_unknown_mode_is_rejected(self):
+        from src.models.esm_encoder import resolve_amp_dtype
+        with pytest.raises(ValueError, match="esm_amp"):
+            resolve_amp_dtype("float8")
+
+
+class TestTokenTable:
+    """
+    The flat token-id store. It replaces a list of Python int lists, which at the ~730k
+    unique sequences of a real database costs about a gigabyte of object overhead.
+    """
+
+    def test_rows_round_trip(self):
+        from src.models.esm_encoder import TokenTable
+        rows = [[0, 5, 9, 2], [0, 7, 2], [0, 3, 3, 3, 3, 2], [0, 2]]
+        table = TokenTable(rows, vocab_size=33)
+        assert len(table) == len(rows)
+        for i, row in enumerate(rows):
+            assert list(table[i]) == row
+            assert len(table[i]) == len(row)
+
+    def test_small_vocabulary_is_stored_as_bytes(self):
+        from src.models.esm_encoder import TokenTable
+        table = TokenTable([[0, 32, 2]], vocab_size=33)
+        assert table.flat.dtype == np.uint8
+
+    def test_large_vocabulary_widens_the_dtype(self):
+        """ The uint8 packing must not silently wrap on a non-ESM tokenizer. """
+        from src.models.esm_encoder import TokenTable
+        table = TokenTable([[0, 70000, 2]], vocab_size=100000)
+        assert list(table[0]) == [0, 70000, 2]
+
+    def test_an_empty_table_is_allowed(self):
+        from src.models.esm_encoder import TokenTable
+        assert len(TokenTable([], vocab_size=33)) == 0
+
+    def test_rows_are_tensorizable(self):
+        """ _run_esm builds its padded batch straight from these rows. """
+        from src.models.esm_encoder import TokenTable
+        table = TokenTable([[0, 4, 5, 2]], vocab_size=33)
+        assert torch.as_tensor(np.asarray(table[0], dtype=np.int64)).tolist() == [0, 4, 5, 2]
+
+
+class TestLengthSortedChunking:
+    """
+    encode_unique sorts by length before chunking, so the results must still come back in
+    the order the indices asked for. A stub encoder makes the permutation checkable
+    without loading ESM: each sequence's "embedding" is a constant equal to its index.
+    """
+
+    class _Stub:
+        """ Mimics LiveESMDomainEncoder.encode_unique's chunking over token_ids. """
+        def __init__(self, lengths, batch_size=4, sort_by_length=True):
+            from src.models.esm_encoder import LiveESMDomainEncoder
+            self.token_ids = [[i] * n for i, n in enumerate(lengths)]
+            self.encode_batch_size = batch_size
+            self.sort_by_length = sort_by_length
+            self.esm_dim = 1
+            self.widths = []
+            self.encode_unique = LiveESMDomainEncoder.encode_unique.__get__(self)
+
+        def parameters(self):
+            yield torch.zeros(1)
+
+        def _run_esm(self, rows):
+            self.widths.append(max(len(r) for r in rows))
+            # row[0] is the sequence index, so the output identifies its input
+            return torch.tensor([[float(r[0])] for r in rows])
+
+    def test_results_come_back_in_the_requested_order(self):
+        lengths = [50, 3, 120, 7, 90, 2, 60, 11]
+        stub = self._Stub(lengths, batch_size=3)
+        out = stub.encode_unique(torch.arange(len(lengths)))
+        assert out.squeeze(1).tolist() == [float(i) for i in range(len(lengths))]
+
+    def test_arbitrary_index_order_is_preserved(self):
+        stub = self._Stub([10, 200, 5, 80, 3, 150], batch_size=2)
+        wanted = torch.tensor([4, 1, 5, 0, 2, 3])
+        out = stub.encode_unique(wanted)
+        assert out.squeeze(1).tolist() == [float(i) for i in wanted.tolist()]
+
+    def test_sorting_cuts_the_padded_width(self):
+        """ The point of the change: a long sequence no longer inflates a whole chunk. """
+        lengths = [200, 5, 5, 5, 200, 5, 5, 5]
+        unsorted = self._Stub(lengths, batch_size=4, sort_by_length=False)
+        unsorted.encode_unique(torch.arange(len(lengths)))
+        sorted_ = self._Stub(lengths, batch_size=4, sort_by_length=True)
+        sorted_.encode_unique(torch.arange(len(lengths)))
+        # every chunk hits a 200-long sequence unsorted; sorted, only the last one does
+        assert unsorted.widths == [200, 200]
+        assert sorted_.widths == [5, 200]
+        assert sum(sorted_.widths) < sum(unsorted.widths)
+
+    def test_empty_request_returns_an_empty_batch(self):
+        stub = self._Stub([10, 20])
+        out = stub.encode_unique(torch.zeros(0, dtype=torch.long))
+        assert out.shape == (0, 1)
+
+
 class TestPooling:
 
     def test_mean_skips_the_special_tokens(self):

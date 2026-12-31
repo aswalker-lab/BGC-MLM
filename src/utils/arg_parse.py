@@ -142,6 +142,16 @@ ARGUMENT_MAP = {
     "projection_hidden":    {"type": int, "default": 0,
                              "help": "Width of a hidden layer in the ESM-to-d_model projection (0, the "
                                      "default, makes it a single linear layer)"},
+    "esm_amp":              {"type": str, "default": "off", "choices": ["off", "bf16", "fp16", "auto"],
+                             "help": "Precision of the ESM forward pass on CUDA. ESM dominates the cost "
+                                     "of a live step, so bf16/fp16 roughly halves both step time and "
+                                     "activation memory; pooling and the layer mix stay in fp32. auto "
+                                     "picks bf16 where the GPU supports it, else fp16. Default off (fp32)"},
+    "esm_no_length_sort":   {"action": "store_true",
+                             "help": "Disable sorting the domain sequences of a batch by length before "
+                                     "chunking them for ESM. Sorting (the default) puts similar lengths "
+                                     "in a chunk so a single long domain no longer pads a whole chunk of "
+                                     "short ones; results are returned in the requested order either way"},
     "lora_rank":            {"type": int, "default": 8, "help": "With --esm_tuning lora: adapter rank (default 8)"},
     "lora_alpha":           {"type": int, "default": 16, "help": "With --esm_tuning lora: adapter alpha (default 16)"},
     "lora_dropout":         {"type": float, "default": 0.05, "help": "With --esm_tuning lora: adapter dropout (default 0.05)"},
@@ -159,6 +169,8 @@ ESM_ARGS = [
     "--esm_pooling",
     "--esm_max_length",
     "--esm_encode_batch_size",
+    "--esm_amp",
+    "--esm_no_length_sort",
     "--esm_lr",
     "--projection_hidden",
     "--lora_rank",
@@ -606,6 +618,9 @@ def _check_esm_args(args, parser):
         parser.error(f"--esm_encode_batch_size must be >= 1, got {args.esm_encode_batch_size}")
     if getattr(args, "lora_rank", 1) < 1:
         parser.error(f"--lora_rank must be >= 1, got {args.lora_rank}")
+    if getattr(args, "esm_amp", "off") != "off" and getattr(args, "esm_mode", "auto") == "cached":
+        print("Warning: --esm_amp only affects the live ESM forward pass, and this run reads "
+              "precomputed vectors, so it does nothing here.")
 
     try:
         from ..models.esm_encoder import check_tuning_mode
