@@ -44,8 +44,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 
 from src.data.loading import load_domain_sequences
 from src.models.esm_encoder import (
-    DEFAULT_ESM_MODEL, ESM_MODELS, POOLING_MODES, pool_residues, resolve_esm_model,
-    save_embedding_cache,
+    DEFAULT_ESM_MODEL, ESM_MODELS, POOLING_MODES, load_esm_backbone, pool_residues,
+    resolve_esm_model, save_embedding_cache,
 )
 
 
@@ -92,7 +92,8 @@ def main(argv=None):
     hf_id, _ = resolve_esm_model(args.esm_model)
     print(f"Loading {hf_id} on {device}", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(hf_id)
-    model = AutoModel.from_pretrained(hf_id)
+    # without the unused, randomly initialized pooling head (see load_esm_backbone)
+    model = load_esm_backbone(AutoModel, hf_id)
     model.eval().to(device)
 
     esm_dim = model.config.hidden_size
